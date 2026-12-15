@@ -57,7 +57,7 @@ class ApkBuildPipeline(
                     apkPath = existingApk.absolutePath,
                     sizeBytes = existingApk.length(),
                     builtAtIso = Instant.now().toString(),
-                    targetAbis = listOf("arm64-v8a", "armeabi-v7a"),
+                    targetAbis = listOf("arm64-v8a"),
                     buildMode = "LOCAL_GODOT_ANDROID",
                     statusMessage = "Verified APK ready for installation."
                 )
@@ -74,7 +74,7 @@ class ApkBuildPipeline(
                 apkPath = null,
                 sizeBytes = 0L,
                 builtAtIso = Instant.now().toString(),
-                targetAbis = listOf("arm64-v8a", "armeabi-v7a"),
+                targetAbis = listOf("arm64-v8a"),
                 buildMode = "GITHUB_ACTIONS_EXPORT",
                 statusMessage = "Pre-flight passed. Export bundle ready for Godot Android Editor or GitHub Actions CI APK build."
             )

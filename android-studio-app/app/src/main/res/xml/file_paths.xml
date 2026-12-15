@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
+    <files-path name="gameforge_projects" path="GAMEFORGE_PROJECTS/" />
     <files-path name="projects" path="projects/" />
     <files-path name="exports" path="exports/" />
     <files-path name="engines" path="engines/" />
+    <files-path name="models" path="models/" />
 </paths>

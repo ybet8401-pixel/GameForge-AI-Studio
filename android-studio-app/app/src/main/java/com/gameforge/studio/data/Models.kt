@@ -2,6 +2,16 @@ package com.gameforge.studio.data
 
 import kotlinx.serialization.Serializable
 
+enum class StudioThemeMode { SYSTEM, LIGHT, DARK }
+
+enum class StudioTab(val route: String, val label: String) {
+    HOME("home", "Home"),
+    PROJECTS("projects", "Projects"),
+    AI_STUDIO("ai_studio", "AI Studio"),
+    ENGINES("engines", "Engines"),
+    SETTINGS("settings", "Settings")
+}
+
 @Serializable
 data class AiModelSpec(
     val id: String = "Qwen/Qwen2.5-Coder-3B-Instruct-GGUF",
@@ -13,7 +23,7 @@ data class AiModelSpec(
     val expectedSha256: String = "",
     val minRamMb: Long = 3_200L,
     val recommendedRamMb: Long = 6_144L,
-    val runtimeEngine: String = "llama.cpp (Android NDK JNI)"
+    val runtimeEngine: String = "llama.cpp (Android NDK arm64-v8a JNI)"
 )
 
 @Serializable
@@ -21,7 +31,9 @@ data class ModelDownloadState(
     val downloadedBytes: Long = 0L,
     val totalBytes: Long = 0L,
     val progress: Float = 0f,
-    val status: String = "Idle",
+    val status: String = "Not Installed",
+    val downloading: Boolean = false,
+    val paused: Boolean = false,
     val sha256Verified: Boolean = false,
     val inferenceVerified: Boolean = false,
     val inferenceLatencyMs: Long = 0L,
@@ -34,6 +46,15 @@ data class ModelDownloadState(
 }
 
 enum class EngineType { GODOT, UNITY, UNREAL }
+
+enum class EngineInstallStatus(val label: String) {
+    NOT_INSTALLED("Not Installed"),
+    DOWNLOADING("Downloading"),
+    VERIFYING("Verifying"),
+    APK_READY_TO_INSTALL("APK Ready to Install"),
+    READY("Engine Ready"),
+    ERROR("Verification Error")
+}
 
 @Serializable
 data class GameEngineInfo(
@@ -49,34 +70,105 @@ data class GameEngineInfo(
     val primaryDownloadUrl: String? = null,
     val exportTemplatesUrl: String? = null,
     val exportTemplatesSizeBytes: Long = 0L,
-    val installStatus: String = "Not Installed",
+    val installStatus: String = EngineInstallStatus.NOT_INSTALLED.label,
     val honestLimitationNote: String? = null
 )
 
-enum class AgentStage(val label: String) {
-    PROMPT_ANALYSIS("Prompt Analysis"),
-    PROJECT_PLANNING("Project Planning"),
-    ASSET_PLANNING("Asset Planning"),
-    CODE_GENERATION("Code Generation"),
-    PROJECT_INTEGRATION("Project Integration"),
-    TESTING("Testing"),
-    FINAL_BUILD("Final Build")
+@Serializable
+data class GodotEnvironmentStatus(
+    val detectedVersion: String = "Not Resolved",
+    val editorPackageInstalled: Boolean = false,
+    val installedPackageVersion: String? = null,
+    val editorApkCachedPath: String? = null,
+    val exportTemplatesInstalled: Boolean = false,
+    val exportTemplatesPath: String? = null,
+    val templatesVerifiedBytes: Long = 0L,
+    val downloadProgress: Float = 0f,
+    val downloadStatus: String = "Not Verified",
+    val isDownloading: Boolean = false,
+    val error: String? = null
+) {
+    val isEngineReady: Boolean
+        get() = editorPackageInstalled && error == null
 }
+
+enum class FileLifecycleStatus(val label: String) {
+    CREATING("CREATING"),
+    WRITING("WRITING"),
+    MODIFYING("MODIFYING"),
+    COMPLETED("COMPLETED"),
+    ERROR("ERROR")
+}
+
+enum class AgentStage(val index: Int, val label: String) {
+    PROMPT_ANALYSIS(1, "Prompt Analysis"),
+    PROJECT_PLANNING(2, "Architecture & GDD"),
+    WORLD_CREATION(3, "3D World & Lighting"),
+    VEHICLES_CHARACTERS(4, "Vehicles, Characters & PBR"),
+    CODE_GENERATION(5, "GDScript & Systems"),
+    PROJECT_INTEGRATION(6, "Scene & Resource Integration"),
+    TESTING(7, "Validation & Auto-Fix")
+}
+
+@Serializable
+data class GameDesignPlan(
+    val title: String = "",
+    val genre: String = "3D Action / Driving",
+    val gameplayLoop: String = "",
+    val cameraMode: String = "Multi-Camera (Chase / Hood / Orbit)",
+    val worldSetting: String = "",
+    val vehicles: List<String> = emptyList(),
+    val characters: List<String> = emptyList(),
+    val physicsSystems: List<String> = emptyList(),
+    val renderingFeatures: List<String> = emptyList(),
+    val audioDesign: List<String> = emptyList(),
+    val uiSystems: List<String> = emptyList(),
+    val plannedFiles: List<String> = emptyList(),
+    val performanceTarget: String = "Android Vulkan/GL3 30-60 FPS, LOD & compressed PBR"
+)
+
+@Serializable
+data class GameProjectMetadata(
+    val id: String,
+    val name: String,
+    val engineType: EngineType = EngineType.GODOT,
+    val engineVersion: String = "4.3-stable",
+    val genre: String = "3D Game",
+    val description: String = "",
+    val rootPath: String = "",
+    val mainScene: String = "res://scenes/Main.tscn",
+    val createdAtEpochMs: Long = 0L,
+    val updatedAtEpochMs: Long = 0L,
+    val fileCount: Int = 0,
+    val isValid: Boolean = false
+)
 
 @Serializable
 data class ProjectFileRecord(
     val relativePath: String,
-    val status: String, // "creating" | "done" | "modified" | "error"
+    val status: String, // FileLifecycleStatus.name or legacy "done"
     val sizeBytes: Long,
-    val updatedAtEpochMs: Long
-)
+    val updatedAtEpochMs: Long,
+    val isDirectory: Boolean = false,
+    val errorMessage: String? = null
+) {
+    val lifecycleStatus: FileLifecycleStatus
+        get() = when (status.uppercase()) {
+            "CREATING" -> FileLifecycleStatus.CREATING
+            "WRITING" -> FileLifecycleStatus.WRITING
+            "MODIFYING" -> FileLifecycleStatus.MODIFYING
+            "ERROR" -> FileLifecycleStatus.ERROR
+            else -> FileLifecycleStatus.COMPLETED
+        }
+}
 
 @Serializable
 data class ProjectVersionSnapshot(
     val versionId: String,
     val timestampEpochMs: Long,
     val prompt: String,
-    val changedFiles: List<String>
+    val changedFiles: List<String>,
+    val summary: String = ""
 )
 
 @Serializable
@@ -88,6 +180,35 @@ data class ValidationReport(
 )
 
 @Serializable
+data class DeviceHealthReport(
+    val totalRamMb: Long,
+    val availableRamMb: Long,
+    val freeStorageMb: Long,
+    val totalStorageMb: Long,
+    val cpuCores: Int,
+    val primaryAbi: String,
+    val supportsArm64: Boolean,
+    val memoryPressure: String, // "Healthy" | "Moderate" | "Critical"
+    val canRunLocalLlm: Boolean,
+    val recommendation: String
+)
+
+@Serializable
+data class PreviewSessionState(
+    val projectId: String = "",
+    val projectName: String = "",
+    val engineVersion: String = "Not Installed",
+    val status: String = "Idle", // "Idle" | "Validating" | "Running" | "Stopped" | "Error"
+    val isRunning: Boolean = false,
+    val isFullscreen: Boolean = false,
+    val projectGodotExists: Boolean = false,
+    val mainScenePath: String = "",
+    val godotInstalled: Boolean = false,
+    val logs: List<String> = emptyList(),
+    val error: String? = null
+)
+
+@Serializable
 data class ApkBuildArtifact(
     val gameName: String,
     val versionName: String,
@@ -96,5 +217,24 @@ data class ApkBuildArtifact(
     val builtAtIso: String,
     val targetAbis: List<String>,
     val buildMode: String, // "LOCAL_GODOT_ANDROID" | "GITHUB_ACTIONS_EXPORT"
-    val statusMessage: String
+    val statusMessage: String,
+    val workflowRunUrl: String? = null
+)
+
+@Serializable
+data class GitHubActionsConfig(
+    val owner: String = "",
+    val repo: String = "",
+    val branch: String = "main",
+    val workflowFile: String = "build-android-apk.yml",
+    val tokenConfigured: Boolean = false
+)
+
+@Serializable
+data class RecentActivityItem(
+    val id: String,
+    val title: String,
+    val detail: String,
+    val timestampEpochMs: Long,
+    val category: String // "Project" | "AI" | "Engine" | "Build" | "System"
 )

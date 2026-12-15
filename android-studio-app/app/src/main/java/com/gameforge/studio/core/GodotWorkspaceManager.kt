@@ -6,109 +6,44 @@ import androidx.core.content.FileProvider
 import com.gameforge.studio.data.ProjectFileRecord
 import com.gameforge.studio.data.ProjectVersionSnapshot
 import com.gameforge.studio.data.ValidationReport
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
 import java.io.File
-import java.util.UUID
 
+/**
+ * Backward-compatible facade over the unified WorkspaceManager + ProjectHistoryManager.
+ * Guarantees zero path divergence between legacy callers, unit tests, PreviewManager, and BuildManager.
+ */
 class GodotWorkspaceManager(private val context: Context) {
-    private val json = Json { prettyPrint = true; ignoreUnknownKeys = true }
+    val workspaceManager: WorkspaceManager = WorkspaceManager(context)
+    private val historyManager: ProjectHistoryManager = ProjectHistoryManager(workspaceManager)
 
-    fun getProjectsRoot(): File = File(context.filesDir, "projects").apply { mkdirs() }
+    fun getProjectsRoot(): File = workspaceManager.getWorkspaceRoot()
 
-    fun getProjectDir(projectId: String): File = File(getProjectsRoot(), projectId).apply { mkdirs() }
+    fun getProjectDir(projectId: String): File = workspaceManager.getProjectDir(projectId)
 
-    fun writeProjectFile(projectId: String, relativePath: String, content: String): ProjectFileRecord {
-        val sanitized = relativePath.trimStart('/').replace("..", "")
-        val target = File(getProjectDir(projectId), sanitized)
-        target.parentFile?.mkdirs()
-        target.writeText(content, Charsets.UTF_8)
-        return ProjectFileRecord(
-            relativePath = sanitized,
-            status = "done",
-            sizeBytes = target.length(),
-            updatedAtEpochMs = System.currentTimeMillis()
-        )
-    }
+    fun writeProjectFile(projectId: String, relativePath: String, content: String): ProjectFileRecord =
+        workspaceManager.writeFile(projectId, relativePath, content)
 
-    fun listProjectFiles(projectId: String): List<ProjectFileRecord> {
-        val root = getProjectDir(projectId)
-        if (!root.exists()) return emptyList()
-        return root.walkTopDown()
-            .filter { it.isFile && !it.path.contains("${File.separator}.history${File.separator}") }
-            .map { file ->
-                ProjectFileRecord(
-                    relativePath = file.relativeTo(root).path.replace(File.separatorChar, '/'),
-                    status = "done",
-                    sizeBytes = file.length(),
-                    updatedAtEpochMs = file.lastModified()
-                )
-            }
-            .sortedBy { it.relativePath }
-            .toList()
-    }
+    fun listProjectFiles(projectId: String): List<ProjectFileRecord> =
+        workspaceManager.listProjectEntries(projectId, includeDirectories = false)
 
-    fun readProjectFile(projectId: String, relativePath: String): String {
-        val target = File(getProjectDir(projectId), relativePath.trimStart('/').replace("..", ""))
-        return if (target.exists() && target.isFile) target.readText(Charsets.UTF_8) else ""
-    }
+    fun readProjectFile(projectId: String, relativePath: String): String =
+        workspaceManager.readFile(projectId, relativePath)
 
-    fun createVersionSnapshot(projectId: String, prompt: String, changedFiles: List<String>): ProjectVersionSnapshot {
-        val root = getProjectDir(projectId)
-        val versionId = "v_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
-        val snapshotDir = File(root, ".history/$versionId").apply { mkdirs() }
+    fun createVersionSnapshot(projectId: String, prompt: String, changedFiles: List<String>): ProjectVersionSnapshot =
+        historyManager.createSnapshot(projectId, prompt, changedFiles)
 
-        listProjectFiles(projectId).forEach { record ->
-            val src = File(root, record.relativePath)
-            val dst = File(snapshotDir, record.relativePath)
-            dst.parentFile?.mkdirs()
-            src.copyTo(dst, overwrite = true)
-        }
+    fun restoreVersion(projectId: String, versionId: String): Boolean =
+        historyManager.rollbackToSnapshot(projectId, versionId)
 
-        val snapshot = ProjectVersionSnapshot(
-            versionId = versionId,
-            timestampEpochMs = System.currentTimeMillis(),
-            prompt = prompt,
-            changedFiles = changedFiles
-        )
-        val historyIndex = File(root, ".history/index.json")
-        val existing = if (historyIndex.exists()) {
-            runCatching { json.decodeFromString<List<ProjectVersionSnapshot>>(historyIndex.readText()) }.getOrDefault(emptyList())
-        } else emptyList()
-
-        historyIndex.writeText(json.encodeToString(listOf(snapshot) + existing))
-        return snapshot
-    }
-
-    fun restoreVersion(projectId: String, versionId: String): Boolean {
-        val root = getProjectDir(projectId)
-        val snapshotDir = File(root, ".history/$versionId")
-        if (!snapshotDir.exists()) return false
-
-        // Clear current project files except .history
-        root.listFiles()?.filter { it.name != ".history" }?.forEach { it.deleteRecursively() }
-        snapshotDir.walkTopDown().filter { it.isFile }.forEach { src ->
-            val rel = src.relativeTo(snapshotDir).path
-            val dst = File(root, rel)
-            dst.parentFile?.mkdirs()
-            src.copyTo(dst, overwrite = true)
-        }
-        return true
-    }
-
-    fun validateProject(projectId: String): ValidationReport {
-        val root = getProjectDir(projectId)
-        return validateGodotDirectory(root)
-    }
+    fun validateProject(projectId: String): ValidationReport =
+        workspaceManager.validateProject(projectId)
 
     fun launchInGodotAndroidRuntime(projectId: String): Result<Unit> {
-        val godotProjectFile = File(getProjectDir(projectId), "project.godot")
-        if (!godotProjectFile.exists()) {
-            return Result.failure(IllegalStateException("project.godot not found in workspace."))
-        }
+        val godotProjectFile = workspaceManager.resolveProjectGodotFile(projectId)
+            ?: return Result.failure(IllegalStateException("project.godot not found in workspace (${getProjectDir(projectId).absolutePath})."))
         val pm = context.packageManager
-        val launchIntent = pm.getLaunchIntentForPackage("org.godotengine.editor.v4")
-            ?: return Result.failure(IllegalStateException("Godot Android Runtime (org.godotengine.editor.v4) is not installed on this device yet."))
+        val launchIntent = pm.getLaunchIntentForPackage(GodotManager.GODOT_ANDROID_PACKAGE)
+            ?: return Result.failure(IllegalStateException("Godot Android Runtime (${GodotManager.GODOT_ANDROID_PACKAGE}) is not installed on this device yet."))
 
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", godotProjectFile)
         launchIntent.action = Intent.ACTION_VIEW
@@ -119,49 +54,7 @@ class GodotWorkspaceManager(private val context: Context) {
     }
 
     companion object {
-        private val RES_REF_REGEX = Regex("""res://([A-Za-z0-9_./-]+\.(?:tscn|gd|gdshader|tres|png|wav))""")
-
-        fun validateGodotDirectory(root: File): ValidationReport {
-            val errors = mutableListOf<String>()
-            val warnings = mutableListOf<String>()
-            val projectFile = File(root, "project.godot")
-
-            if (!projectFile.exists()) {
-                errors.add("Missing required project.godot manifest.")
-                return ValidationReport(false, 0, errors, warnings)
-            }
-
-            val projectText = projectFile.readText(Charsets.UTF_8)
-            if (!projectText.contains("config/name=")) {
-                errors.add("project.godot is missing config/name.")
-            }
-            if (!projectText.contains("run/main_scene=")) {
-                errors.add("project.godot is missing run/main_scene.")
-            }
-
-            val files = root.walkTopDown()
-                .filter { it.isFile && !it.path.contains(".history") }
-                .toList()
-
-            files.forEach { file ->
-                val text = file.readText(Charsets.UTF_8)
-                RES_REF_REGEX.findAll(text).forEach { match ->
-                    val refRel = match.groupValues[1]
-                    if (!File(root, refRel).exists()) {
-                        errors.add("Broken res:// reference '$refRel' in ${file.relativeTo(root).path}")
-                    }
-                }
-                if (file.extension == "gd" && !text.contains("extends ")) {
-                    warnings.add("GDScript ${file.name} does not declare an 'extends' base class.")
-                }
-            }
-
-            return ValidationReport(
-                passed = errors.isEmpty(),
-                checkedFiles = files.size,
-                errors = errors,
-                warnings = warnings
-            )
-        }
+        fun validateGodotDirectory(root: File): ValidationReport =
+            WorkspaceManager.validateGodotDirectory(root)
     }
 }
