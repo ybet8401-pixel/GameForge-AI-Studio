@@ -20,7 +20,9 @@ jobs:
 
       - name: Clone Pinned llama.cpp for Native Android JNI
         run: |
+          set -euo pipefail
           mkdir -p app/src/main/cpp/third_party
+          rm -rf app/src/main/cpp/third_party/llama.cpp
           git clone --depth 1 --branch b4466 https://github.com/ggml-org/llama.cpp.git app/src/main/cpp/third_party/llama.cpp
 
       - name: Set up JDK 17
@@ -39,48 +41,74 @@ jobs:
         with:
           gradle-version: 8.10.2
 
-      - name: Pre-Build ABI, NDK & CMake Configuration Guard
+      - name: Ensure Project Gradle Wrapper (8.10.2)
+        run: |
+          set -euo pipefail
+          test -f gradle/wrapper/gradle-wrapper.properties
+          if [ ! -f ./gradlew ] || [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
+            gradle wrapper --gradle-version 8.10.2
+          fi
+          chmod +x ./gradlew
+          ./gradlew --version
+
+      - name: Pre-Build Project, ABI, NDK & CMake Guard
         run: |
           set -euo pipefail
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
           test -n "$SDK_DIR"
+          test -f settings.gradle.kts
+          test -f build.gradle.kts
+          test -f app/build.gradle.kts
+          test -f app/src/main/cpp/CMakeLists.txt
+          test -f app/src/main/cpp/llama_jni.cpp
           test -f app/src/main/cpp/third_party/llama.cpp/CMakeLists.txt
           test -f app/src/main/cpp/third_party/llama.cpp/include/llama.h
           test -d "${SDK_DIR}/ndk/27.0.12077973"
           test -d "${SDK_DIR}/cmake/3.22.1"
+          test -d "${SDK_DIR}/build-tools/35.0.0"
           grep -q 'ndkVersion = "27.0.12077973"' app/build.gradle.kts
+          grep -q 'version = "3.22.1"' app/build.gradle.kts
           grep -q 'arm64-v8a' app/build.gradle.kts
           if grep -q 'armeabi-v7a' app/build.gradle.kts; then
             echo "Configuration error: armeabi-v7a must not be enabled in app/build.gradle.kts"
             exit 1
           fi
           grep -q 'GGML_LLAMAFILE OFF' app/src/main/cpp/CMakeLists.txt
+          grep -q 'GGML_NATIVE OFF' app/src/main/cpp/CMakeLists.txt
           grep -q 'GAMEFORGE_HAS_LLAMA_CPP=1' app/src/main/cpp/CMakeLists.txt
-          echo "Pre-build guard passed: NDK 27.0.12077973, CMake 3.22.1, arm64-v8a only, GGML_LLAMAFILE=OFF, llama.cpp b4466 present."
+          grep -q 'llama_kv_cache_clear' app/src/main/cpp/llama_jni.cpp
+          if grep -q 'llama_kv_self_clear' app/src/main/cpp/llama_jni.cpp; then
+            echo "Configuration error: incompatible llama_kv_self_clear found in llama_jni.cpp"
+            exit 1
+          fi
+          echo "Pre-build guard passed: NDK 27.0.12077973, CMake 3.22.1, arm64-v8a only, GGML_LLAMAFILE=OFF, llama.cpp b4466 ready."
+
+      - name: Inspect Registered Gradle Tasks
+        run: ./gradlew :app:tasks --all
 
       - name: Run Kotlin Unit Tests
-        run: gradle testDebugUnitTest --stacktrace
+        run: ./gradlew :app:testDebugUnitTest --stacktrace
 
-      - name: Configure Native CMake (arm64-v8a)
-        run: gradle ':app:configureCMakeDebug[arm64-v8a]' --stacktrace
-
-      - name: Build Native C++ & JNI Libraries (arm64-v8a)
-        run: gradle ':app:buildCMakeDebug[arm64-v8a]' --stacktrace
-
-      - name: Build Debug APK
-        run: gradle assembleDebug --stacktrace
+      - name: Build Debug APK (with Native CMake & JNI arm64-v8a)
+        run: ./gradlew :app:assembleDebug --stacktrace --info
 
       - name: Verify APK & arm64-v8a Native Libraries Integrity
         run: |
           set -euo pipefail
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
-          if [ ! -f "$APK_PATH" ]; then
-            echo "Build error: APK output missing at $APK_PATH"
+          if [ ! -s "$APK_PATH" ]; then
+            echo "Build error: APK output missing or empty at $APK_PATH"
             exit 1
           fi
           ls -lh "$APK_PATH"
-          APK_CONTENTS="$(unzip -l "$APK_PATH")"
-          echo "$APK_CONTENTS" | grep 'lib/' || true
+          "${SDK_DIR}/build-tools/35.0.0/apksigner" verify --verbose "$APK_PATH"
+          BADGING="$("${SDK_DIR}/build-tools/35.0.0/aapt2" dump badging "$APK_PATH")"
+          printf '%s\n' "$BADGING" | grep -E '^(package|sdkVersion|targetSdkVersion|native-code):' || true
+          APK_LIST="$(mktemp)"
+          trap 'rm -f "$APK_LIST"' EXIT
+          unzip -l "$APK_PATH" > "$APK_LIST"
+          grep 'lib/' "$APK_LIST" || true
           for LIB in \
             lib/arm64-v8a/libgameforge_llama_jni.so \
             lib/arm64-v8a/libllama.so \
@@ -88,22 +116,37 @@ jobs:
             lib/arm64-v8a/libggml-base.so \
             lib/arm64-v8a/libggml-cpu.so \
             lib/arm64-v8a/libc++_shared.so; do
-            if ! echo "$APK_CONTENTS" | grep -q "$LIB"; then
+            if ! grep -Fq "$LIB" "$APK_LIST"; then
               echo "Build error: required native library missing from APK: $LIB"
               exit 1
             fi
           done
-          if echo "$APK_CONTENTS" | grep -q 'lib/armeabi-v7a/'; then
+          if grep -Fq 'lib/armeabi-v7a/' "$APK_LIST"; then
             echo "Build error: unexpected armeabi-v7a native library found inside APK"
             exit 1
           fi
           sha256sum "$APK_PATH" > app/build/outputs/apk/debug/app-debug.apk.sha256
-          echo "Verified APK and all required arm64-v8a native libraries."
+          echo "Verified real APK, Android signature, and all required arm64-v8a native libraries."
+
+      - name: Upload Failure Logs on Build Error
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gameforge-android-build-failure-logs
+          if-no-files-found: ignore
+          path: |
+            android-studio-app/app/.cxx/**/build_output.txt
+            android-studio-app/app/.cxx/**/configure_stdout.txt
+            android-studio-app/app/.cxx/**/configure_stderr.txt
+            android-studio-app/app/.cxx/**/metadata_generation_command.txt
+            android-studio-app/app/build/reports/**
+          retention-days: 14
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: gameforge-ai-studio-android-apk
+          if-no-files-found: error
           path: |
             android-studio-app/app/build/outputs/apk/debug/app-debug.apk
             android-studio-app/app/build/outputs/apk/debug/app-debug.apk.sha256
