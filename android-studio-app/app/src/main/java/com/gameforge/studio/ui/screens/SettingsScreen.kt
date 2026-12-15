@@ -208,7 +208,7 @@ fun SettingsScreen(
                                 repo = ghRepo,
                                 branch = ghBranch,
                                 workflowFile = ghWorkflow,
-                                personalAccessToken = ghToken.takeIf { it.isNotBlank() }
+                                token = ghToken.takeIf { it.isNotBlank() }
                             )
                             ghToken = ""
                         },

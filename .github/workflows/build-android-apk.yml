@@ -84,15 +84,30 @@ jobs:
           echo "Pre-build guard passed: NDK 27.0.12077973, CMake 3.22.1, arm64-v8a only, GGML_LLAMAFILE=OFF, llama.cpp b4466 ready."
 
       - name: Inspect Registered Gradle Tasks
-        run: ./gradlew :app:tasks --all
+        run: |
+          set -euo pipefail
+          mkdir -p build-logs
+          ./gradlew :app:tasks --all 2>&1 | tee build-logs/gradle-tasks.log
+
+      - name: Compile Debug Kotlin
+        run: |
+          set -euo pipefail
+          mkdir -p build-logs
+          ./gradlew :app:compileDebugKotlin --stacktrace 2>&1 | tee build-logs/compile-debug-kotlin.log
 
       - name: Run Kotlin Unit Tests
-        run: ./gradlew :app:testDebugUnitTest --stacktrace
+        run: |
+          set -euo pipefail
+          mkdir -p build-logs
+          ./gradlew :app:testDebugUnitTest --stacktrace 2>&1 | tee build-logs/test-debug-unit-test.log
 
       - name: Build Debug APK (with Native CMake & JNI arm64-v8a)
-        run: ./gradlew :app:assembleDebug --stacktrace --info
+        run: |
+          set -euo pipefail
+          mkdir -p build-logs
+          ./gradlew :app:assembleDebug --stacktrace --info 2>&1 | tee build-logs/assemble-debug.log
 
-      - name: Verify APK & arm64-v8a Native Libraries Integrity
+      - name: Verify APK, AndroidManifest & arm64-v8a Native Libraries Integrity
         run: |
           set -euo pipefail
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
@@ -102,12 +117,21 @@ jobs:
             exit 1
           fi
           ls -lh "$APK_PATH"
+          stat -c 'APK_SIZE_BYTES=%s' "$APK_PATH"
           "${SDK_DIR}/build-tools/35.0.0/apksigner" verify --verbose "$APK_PATH"
           BADGING="$("${SDK_DIR}/build-tools/35.0.0/aapt2" dump badging "$APK_PATH")"
           printf '%s\n' "$BADGING" | grep -E '^(package|sdkVersion|targetSdkVersion|native-code):' || true
           APK_LIST="$(mktemp)"
           trap 'rm -f "$APK_LIST"' EXIT
           unzip -l "$APK_PATH" > "$APK_LIST"
+          if ! grep -Fq 'AndroidManifest.xml' "$APK_LIST"; then
+            echo "Build error: AndroidManifest.xml missing from APK"
+            exit 1
+          fi
+          if ! grep -Fq 'classes.dex' "$APK_LIST"; then
+            echo "Build error: classes.dex missing from APK"
+            exit 1
+          fi
           grep 'lib/' "$APK_LIST" || true
           for LIB in \
             lib/arm64-v8a/libgameforge_llama_jni.so \
@@ -126,23 +150,38 @@ jobs:
             exit 1
           fi
           sha256sum "$APK_PATH" > app/build/outputs/apk/debug/app-debug.apk.sha256
-          echo "Verified real APK, Android signature, and all required arm64-v8a native libraries."
+          echo "Verified real APK, AndroidManifest.xml, Android signature, and all required arm64-v8a native libraries."
 
       - name: Upload Failure Logs on Build Error
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: gameforge-android-build-failure-logs
-          if-no-files-found: ignore
+          if-no-files-found: warn
           path: |
+            android-studio-app/build-logs/**
             android-studio-app/app/.cxx/**/build_output.txt
             android-studio-app/app/.cxx/**/configure_stdout.txt
             android-studio-app/app/.cxx/**/configure_stderr.txt
             android-studio-app/app/.cxx/**/metadata_generation_command.txt
             android-studio-app/app/build/reports/**
+            android-studio-app/app/build/test-results/**
+          retention-days: 14
+
+      - name: Upload Build & Unit Test Reports
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gameforge-android-build-reports
+          if-no-files-found: warn
+          path: |
+            android-studio-app/build-logs/**
+            android-studio-app/app/build/reports/**
+            android-studio-app/app/build/test-results/**
           retention-days: 14
 
       - name: Upload APK Artifact
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: gameforge-ai-studio-android-apk
