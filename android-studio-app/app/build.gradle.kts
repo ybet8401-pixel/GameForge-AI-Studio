@@ -8,6 +8,7 @@ plugins {
 android {
     namespace = "com.gameforge.studio"
     compileSdk = 35
+    ndkVersion = "27.0.12077973"
 
     defaultConfig {
         applicationId = "com.gameforge.studio"
@@ -22,13 +23,27 @@ android {
         }
 
         ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            abiFilters.clear()
+            abiFilters += listOf("arm64-v8a")
         }
 
         externalNativeBuild {
             cmake {
+                abiFilters.clear()
+                abiFilters += listOf("arm64-v8a")
                 cppFlags += listOf("-std=c++17", "-O3", "-fexceptions")
-                arguments += listOf("-DANDROID_STL=c++_shared")
+                arguments += listOf(
+                    "-DANDROID_STL=c++_shared",
+                    "-DCMAKE_BUILD_TYPE=Release",
+                    "-DGGML_NATIVE=OFF",
+                    "-DGGML_LLAMAFILE=OFF",
+                    "-DGGML_OPENMP=OFF",
+                    "-DGGML_CPU_AARCH64=ON",
+                    "-DLLAMA_BUILD_TESTS=OFF",
+                    "-DLLAMA_BUILD_EXAMPLES=OFF",
+                    "-DLLAMA_BUILD_SERVER=OFF",
+                    "-DLLAMA_CURL=OFF"
+                )
             }
         }
     }

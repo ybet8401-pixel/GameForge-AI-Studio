@@ -32,28 +32,73 @@ jobs:
       - name: Setup Android SDK & NDK
         uses: android-actions/setup-android@v3
         with:
-          packages: "platforms;android-35 build-tools;35.0.0 ndk;27.1.12297006 cmake;3.22.1"
+          packages: "platforms;android-35 build-tools;35.0.0 ndk;27.0.12077973 cmake;3.22.1"
 
       - name: Setup Gradle 8.10.2
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.10.2
 
+      - name: Pre-Build ABI, NDK & CMake Configuration Guard
+        run: |
+          set -euo pipefail
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          test -n "$SDK_DIR"
+          test -f app/src/main/cpp/third_party/llama.cpp/CMakeLists.txt
+          test -f app/src/main/cpp/third_party/llama.cpp/include/llama.h
+          test -d "${SDK_DIR}/ndk/27.0.12077973"
+          test -d "${SDK_DIR}/cmake/3.22.1"
+          grep -q 'ndkVersion = "27.0.12077973"' app/build.gradle.kts
+          grep -q 'arm64-v8a' app/build.gradle.kts
+          if grep -q 'armeabi-v7a' app/build.gradle.kts; then
+            echo "Configuration error: armeabi-v7a must not be enabled in app/build.gradle.kts"
+            exit 1
+          fi
+          grep -q 'GGML_LLAMAFILE OFF' app/src/main/cpp/CMakeLists.txt
+          grep -q 'GAMEFORGE_HAS_LLAMA_CPP=1' app/src/main/cpp/CMakeLists.txt
+          echo "Pre-build guard passed: NDK 27.0.12077973, CMake 3.22.1, arm64-v8a only, GGML_LLAMAFILE=OFF, llama.cpp b4466 present."
+
       - name: Run Kotlin Unit Tests
         run: gradle testDebugUnitTest --stacktrace
+
+      - name: Configure Native CMake (arm64-v8a)
+        run: gradle ':app:configureCMakeDebug[arm64-v8a]' --stacktrace
+
+      - name: Build Native C++ & JNI Libraries (arm64-v8a)
+        run: gradle ':app:buildCMakeDebug[arm64-v8a]' --stacktrace
 
       - name: Build Debug APK
         run: gradle assembleDebug --stacktrace
 
-      - name: Verify APK Artifact Integrity
+      - name: Verify APK & arm64-v8a Native Libraries Integrity
         run: |
+          set -euo pipefail
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
           if [ ! -f "$APK_PATH" ]; then
             echo "Build error: APK output missing at $APK_PATH"
             exit 1
           fi
           ls -lh "$APK_PATH"
+          APK_CONTENTS="$(unzip -l "$APK_PATH")"
+          echo "$APK_CONTENTS" | grep 'lib/' || true
+          for LIB in \
+            lib/arm64-v8a/libgameforge_llama_jni.so \
+            lib/arm64-v8a/libllama.so \
+            lib/arm64-v8a/libggml.so \
+            lib/arm64-v8a/libggml-base.so \
+            lib/arm64-v8a/libggml-cpu.so \
+            lib/arm64-v8a/libc++_shared.so; do
+            if ! echo "$APK_CONTENTS" | grep -q "$LIB"; then
+              echo "Build error: required native library missing from APK: $LIB"
+              exit 1
+            fi
+          done
+          if echo "$APK_CONTENTS" | grep -q 'lib/armeabi-v7a/'; then
+            echo "Build error: unexpected armeabi-v7a native library found inside APK"
+            exit 1
+          fi
           sha256sum "$APK_PATH" > app/build/outputs/apk/debug/app-debug.apk.sha256
+          echo "Verified APK and all required arm64-v8a native libraries."
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
