@@ -1,0 +1,65 @@
+name: Build GAMEFORGE AI STUDIO Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: android-studio-app
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Clone Pinned llama.cpp for Native Android JNI
+        run: |
+          mkdir -p app/src/main/cpp/third_party
+          git clone --depth 1 --branch b4466 https://github.com/ggml-org/llama.cpp.git app/src/main/cpp/third_party/llama.cpp
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0 ndk;27.1.12297006 cmake;3.22.1"
+
+      - name: Setup Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
+
+      - name: Run Kotlin Unit Tests
+        run: gradle testDebugUnitTest --stacktrace
+
+      - name: Build Debug APK
+        run: gradle assembleDebug --stacktrace
+
+      - name: Verify APK Artifact Integrity
+        run: |
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$APK_PATH" ]; then
+            echo "Build error: APK output missing at $APK_PATH"
+            exit 1
+          fi
+          ls -lh "$APK_PATH"
+          sha256sum "$APK_PATH" > app/build/outputs/apk/debug/app-debug.apk.sha256
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gameforge-ai-studio-android-apk
+          path: |
+            android-studio-app/app/build/outputs/apk/debug/app-debug.apk
+            android-studio-app/app/build/outputs/apk/debug/app-debug.apk.sha256
+          retention-days: 30

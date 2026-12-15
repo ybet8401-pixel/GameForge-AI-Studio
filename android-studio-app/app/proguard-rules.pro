@@ -1,0 +1,3 @@
+-keep class com.gameforge.studio.core.LlamaNativeBridge { *; }
+-keep class com.gameforge.studio.data.** { *; }
+-dontwarn okhttp3.**

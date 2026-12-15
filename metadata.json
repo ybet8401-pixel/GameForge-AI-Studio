@@ -1,0 +1,6 @@
+{
+  "name": "GAMEFORGE AI STUDIO",
+  "description": "AI Game Development Studio for Android with real Godot 4 project generation, live 3D playable preview, multi-stage coding agent, and complete Kotlin/Jetpack Compose GitHub Actions APK pipeline.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
