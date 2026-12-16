@@ -1,6 +1,7 @@
 package com.gameforge.studio.ui.state
 
 import android.content.Context
+import android.net.Uri
 import com.gameforge.studio.core.*
 import com.gameforge.studio.data.*
 import kotlinx.coroutines.CoroutineScope
@@ -32,6 +33,8 @@ data class StudioUiState(
     val selectedEditorPath: String = "",
     val editorContent: String = "",
     val editorDirty: Boolean = false,
+    val editorCanUndo: Boolean = false,
+    val editorCanRedo: Boolean = false,
     val bannerMessage: String? = null
 )
 
@@ -52,17 +55,22 @@ class StudioViewModel(appContext: Context) {
     private val modelDownloadManager = ModelDownloadManager(appContext, nativeLlamaEngine)
     val aiModelManager = AIModelManager(modelDownloadManager, deviceCompatibilityManager)
 
+    val assetManager = AssetManager(workspaceManager)
     val godotManager = GodotManager(appContext, workspaceManager)
+    val godotExecutionBridge = GodotExecutionBridge(appContext, workspaceManager, godotManager)
+    val godotEngineManager = GodotEngineManager(godotManager, godotExecutionBridge, workspaceManager)
     private val engineDiscoveryService = EngineDiscoveryService()
     val engineManager = EngineManager(engineDiscoveryService, godotManager)
 
-    val errorRecoveryManager = ErrorRecoveryManager(workspaceManager, nativeLlamaEngine)
+    val errorRecoveryManager = ErrorRecoveryManager(workspaceManager, nativeLlamaEngine, historyManager)
     val gameDevelopmentAgent = GameDevelopmentAgent(
         inferenceEngine = aiInferenceEngine,
         workspaceManager = workspaceManager,
         projectManager = projectManager,
         historyManager = historyManager,
-        errorRecoveryManager = errorRecoveryManager
+        errorRecoveryManager = errorRecoveryManager,
+        assetManager = assetManager,
+        godotBridge = godotExecutionBridge
     )
     val previewManager = PreviewManager(appContext, workspaceManager, projectManager, godotManager)
     val gitHubActionsManager = GitHubActionsManager(appContext)
@@ -80,7 +88,10 @@ class StudioViewModel(appContext: Context) {
     private val _uiState = MutableStateFlow(StudioUiState(themeMode = loadSavedThemeMode()))
     val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()
 
+    private val appContextRef: Context = appContext
     private var activeAgentJob: Job? = null
+    private val editorUndoStack = ArrayDeque<String>()
+    private val editorRedoStack = ArrayDeque<String>()
 
     init {
         initializeWorkspace()
@@ -206,15 +217,69 @@ class StudioViewModel(appContext: Context) {
     fun openFileInEditor(relativePath: String) {
         val active = _uiState.value.activeProject ?: return
         val content = workspaceManager.readFile(active.id, relativePath)
+        editorUndoStack.clear()
+        editorRedoStack.clear()
         _uiState.value = _uiState.value.copy(
             selectedEditorPath = relativePath,
             editorContent = content,
-            editorDirty = false
+            editorDirty = false,
+            editorCanUndo = false,
+            editorCanRedo = false
         )
     }
 
     fun updateEditorContent(newContent: String) {
-        _uiState.value = _uiState.value.copy(editorContent = newContent, editorDirty = true)
+        val prev = _uiState.value.editorContent
+        if (prev != newContent) {
+            if (editorUndoStack.size >= 40) editorUndoStack.removeFirst()
+            editorUndoStack.addLast(prev)
+            editorRedoStack.clear()
+        }
+        _uiState.value = _uiState.value.copy(
+            editorContent = newContent,
+            editorDirty = true,
+            editorCanUndo = editorUndoStack.isNotEmpty(),
+            editorCanRedo = editorRedoStack.isNotEmpty()
+        )
+    }
+
+    fun undoEditor() {
+        if (editorUndoStack.isEmpty()) return
+        val current = _uiState.value.editorContent
+        val previous = editorUndoStack.removeLast()
+        editorRedoStack.addLast(current)
+        _uiState.value = _uiState.value.copy(
+            editorContent = previous,
+            editorDirty = true,
+            editorCanUndo = editorUndoStack.isNotEmpty(),
+            editorCanRedo = editorRedoStack.isNotEmpty()
+        )
+    }
+
+    fun redoEditor() {
+        if (editorRedoStack.isEmpty()) return
+        val current = _uiState.value.editorContent
+        val next = editorRedoStack.removeLast()
+        editorUndoStack.addLast(current)
+        _uiState.value = _uiState.value.copy(
+            editorContent = next,
+            editorDirty = true,
+            editorCanUndo = editorUndoStack.isNotEmpty(),
+            editorCanRedo = editorRedoStack.isNotEmpty()
+        )
+    }
+
+    fun importAssetUri(uri: Uri, displayName: String) {
+        val active = _uiState.value.activeProject ?: return
+        assetManager.importAssetFromUri(appContextRef, active.id, uri, displayName)
+            .onSuccess { record ->
+                refreshAllState(active.id)
+                recordActivity("Imported asset", "${record.relativePath} (${record.format})", "Project")
+                _uiState.value = _uiState.value.copy(bannerMessage = "Verified & imported ${record.relativePath}")
+            }
+            .onFailure { err ->
+                _uiState.value = _uiState.value.copy(bannerMessage = "Asset import rejected: ${err.message}")
+            }
     }
 
     fun saveEditorFile() {

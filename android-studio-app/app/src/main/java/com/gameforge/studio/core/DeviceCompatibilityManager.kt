@@ -52,6 +52,16 @@ class DeviceCompatibilityManager(private val context: Context) {
                 "Device ready for arm64-v8a llama.cpp inference and Godot 4 workspace projects."
         }
 
+        val glesVersion = runCatching {
+            am.deviceConfigurationInfo?.glEsVersion?.takeIf { it.isNotBlank() } ?: "Unknown"
+        }.getOrDefault("Unknown")
+
+        val qualityTier = when {
+            totalRamMb >= 7_000L && availRamMb >= 2_500L && cores >= 8 -> "High (PBR + Shadows + MSAA 4x + LOD)"
+            totalRamMb >= 4_000L && availRamMb >= 1_500L && cores >= 4 -> "Medium (PBR + Shadows + MSAA 2x + LOD)"
+            else -> "Low (Compressed Textures + Reduced Shadows + Aggressive LOD)"
+        }
+
         return DeviceHealthReport(
             totalRamMb = totalRamMb,
             availableRamMb = availRamMb,
@@ -62,7 +72,9 @@ class DeviceCompatibilityManager(private val context: Context) {
             supportsArm64 = supportsArm64,
             memoryPressure = pressure,
             canRunLocalLlm = canRunLlm,
-            recommendation = recommendation
+            recommendation = recommendation,
+            glesVersion = "OpenGL ES $glesVersion",
+            recommendedQualityTier = qualityTier
         )
     }
 

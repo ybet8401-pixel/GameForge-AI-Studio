@@ -108,6 +108,11 @@ fun SettingsScreen(
                     fontFamily = FontFamily.Monospace
                 )
                 Text(
+                    text = "GPU: ${health?.glesVersion ?: "Inspecting"} · 3D Tier: ${health?.recommendedQualityTier ?: "Medium"}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace
+                )
+                Text(
                     text = "Native llama.cpp JNI: ${if (nativeReady) "Compiled & Loaded (arm64-v8a)" else "Not Bundled"}",
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontFamily.Monospace

@@ -190,7 +190,9 @@ data class DeviceHealthReport(
     val supportsArm64: Boolean,
     val memoryPressure: String, // "Healthy" | "Moderate" | "Critical"
     val canRunLocalLlm: Boolean,
-    val recommendation: String
+    val recommendation: String,
+    val glesVersion: String = "Unknown",
+    val recommendedQualityTier: String = "Medium"
 )
 
 @Serializable
@@ -237,4 +239,75 @@ data class RecentActivityItem(
     val detail: String,
     val timestampEpochMs: Long,
     val category: String // "Project" | "AI" | "Engine" | "Build" | "System"
+)
+
+enum class GameCreationPhase(val index: Int, val label: String) {
+    DEEP_PROMPT_ANALYSIS(1, "Deep Prompt Analysis"),
+    GAME_DESIGN_DOCUMENT(2, "Game Design Document"),
+    PROJECT_CREATION(3, "Project Creation"),
+    WORLD_CREATION(4, "World Creation"),
+    ASSET_CREATION(5, "Asset Creation"),
+    PROGRAMMING(6, "Programming"),
+    INTEGRATION(7, "Integration"),
+    ENGINE_VALIDATION(8, "Engine Validation"),
+    ERROR_CORRECTION(9, "Error Correction"),
+    EXECUTION(10, "Execution"),
+    APK_EXPORT(11, "APK Export")
+}
+
+@Serializable
+data class AgentToolCall(
+    val tool: String,
+    val arguments: Map<String, String> = emptyMap()
+)
+
+@Serializable
+data class AgentToolExecutionRecord(
+    val tool: String,
+    val success: Boolean,
+    val summary: String,
+    val output: String,
+    val timestampEpochMs: Long
+)
+
+@Serializable
+data class AssetMetadataRecord(
+    val relativePath: String,
+    val format: String,
+    val category: String,
+    val sizeBytes: Long,
+    val sha256: String,
+    val license: String,
+    val verified: Boolean,
+    val importedAtEpochMs: Long
+)
+
+@Serializable
+data class GodotDiagnosticIssue(
+    val file: String,
+    val line: Int,
+    val severity: String, // "ERROR" | "WARNING"
+    val message: String
+)
+
+@Serializable
+data class GodotExecutionResult(
+    val executedLocally: Boolean,
+    val mode: String, // "ANDROID_GODOT_EDITOR_HANDOFF" | "HEADLESS_GODOT_CLI" | "STATIC_ENGINE_VERIFIER"
+    val passed: Boolean,
+    val exitCode: Int,
+    val logs: List<String>,
+    val issues: List<GodotDiagnosticIssue> = emptyList()
+)
+
+@Serializable
+data class RecoveryLogEntry(
+    val timestampEpochMs: Long,
+    val errorMessage: String,
+    val file: String?,
+    val line: Int?,
+    val rootCause: String,
+    val backupVersionId: String?,
+    val recovered: Boolean,
+    val summary: String
 )

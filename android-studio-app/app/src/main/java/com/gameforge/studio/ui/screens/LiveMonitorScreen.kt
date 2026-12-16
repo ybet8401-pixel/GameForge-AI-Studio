@@ -27,6 +27,8 @@ fun LiveMonitorScreen(
     onOpenPreview: () -> Unit
 ) {
     val monitor by viewModel.agentMonitor.collectAsState()
+    val modelState by viewModel.modelState.collectAsState()
+    val godotStatus by viewModel.godotStatus.collectAsState()
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -47,11 +49,11 @@ fun LiveMonitorScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Stage ${monitor.activeStage.index}/7 · ${monitor.activeStage.label}",
+                            text = "Phase ${monitor.activePhase.index}/11 · ${monitor.activePhase.label}",
                             style = MaterialTheme.typography.titleMedium
                         )
                         Text(
-                            text = "Tasks completed: ${monitor.completedTasks} / ${monitor.totalTasks}",
+                            text = "Completed phases: ${monitor.completedTasks} / ${monitor.totalTasks} · Tools run: ${monitor.toolHistory.size}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -70,6 +72,21 @@ fun LiveMonitorScreen(
                     modifier = Modifier.fillMaxWidth().height(8.dp),
                     color = AgentViolet
                 )
+
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    StatusIndicatorLabel(
+                        label = if (modelState.isReady) "AI Model Ready" else "AI: ${modelState.status}",
+                        tone = if (modelState.isReady) SemanticTone.SUCCESS else SemanticTone.WARNING
+                    )
+                    StatusIndicatorLabel(
+                        label = if (godotStatus.isEngineReady) "Godot ${godotStatus.installedPackageVersion}" else "Godot: ${godotStatus.downloadStatus}",
+                        tone = if (godotStatus.isEngineReady) SemanticTone.SUCCESS else SemanticTone.INFO
+                    )
+                }
 
                 monitor.currentFile?.let { file ->
                     Spacer(Modifier.height(8.dp))
@@ -117,6 +134,20 @@ fun LiveMonitorScreen(
             }
         }
 
+        monitor.designPlan?.let { plan ->
+            item {
+                StudioSurfaceCard(padding = 14.dp) {
+                    SectionHeader(title = "Game Design Plan", subtitle = "${plan.title} · ${plan.genre}")
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "Camera: ${plan.cameraMode}\nWorld: ${plan.worldSetting}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
         monitor.error?.let { err ->
             item {
                 StudioSurfaceCard(padding = 14.dp) {
@@ -127,21 +158,54 @@ fun LiveMonitorScreen(
             }
         }
 
-        monitor.validation?.let { report ->
+        if (monitor.engineIssues.isNotEmpty()) {
             item {
                 StudioSurfaceCard(padding = 14.dp) {
                     StatusIndicatorLabel(
-                        label = if (report.passed) "Validation Passed (${report.checkedFiles} files)" else "Validation Found ${report.errors.size} Error(s)",
-                        tone = if (report.passed) SemanticTone.SUCCESS else SemanticTone.ERROR
+                        label = "Godot Engine Diagnostics (${monitor.engineIssues.size})",
+                        tone = if (monitor.engineIssues.any { it.severity == "ERROR" }) SemanticTone.ERROR else SemanticTone.WARNING
                     )
-                    report.errors.forEach { err ->
+                    monitor.engineIssues.take(8).forEach { issue ->
                         Spacer(Modifier.height(4.dp))
-                        Text(err, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                        Text(
+                            text = "${issue.file}:${issue.line} [${issue.severity}] ${issue.message}",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = if (issue.severity == "ERROR") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
-                    report.warnings.forEach { warn ->
-                        Spacer(Modifier.height(4.dp))
-                        Text(warn, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+
+        if (monitor.toolHistory.isNotEmpty()) {
+            item {
+                SectionHeader(title = "Autonomous Agent Tool Calls", subtitle = "${monitor.toolHistory.size} sandboxed tool execution(s)")
+            }
+            items(monitor.toolHistory.takeLast(12).reversed()) { rec ->
+                StudioSurfaceCard(padding = 10.dp) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "${rec.tool}()",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontFamily = FontFamily.Monospace,
+                            color = AgentViolet
+                        )
+                        StatusIndicatorLabel(
+                            label = if (rec.success) "OK" else "FAIL",
+                            tone = if (rec.success) SemanticTone.SUCCESS else SemanticTone.ERROR
+                        )
                     }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = rec.summary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
         }
@@ -173,7 +237,7 @@ fun LiveMonitorScreen(
         }
 
         item {
-            SectionHeader(title = "Execution Log", subtitle = "Real-time pipeline events")
+            SectionHeader(title = "Execution & Godot Log", subtitle = "Real-time pipeline events")
         }
         items(monitor.logs) { line ->
             Text(
