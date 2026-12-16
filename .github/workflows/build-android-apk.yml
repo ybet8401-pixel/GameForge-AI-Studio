@@ -134,6 +134,7 @@ jobs:
           fi
           grep 'lib/' "$APK_LIST" || true
           for LIB in \
+            lib/arm64-v8a/libgodot_android.so \
             lib/arm64-v8a/libgameforge_llama_jni.so \
             lib/arm64-v8a/libllama.so \
             lib/arm64-v8a/libggml.so \
@@ -150,7 +151,7 @@ jobs:
             exit 1
           fi
           sha256sum "$APK_PATH" > app/build/outputs/apk/debug/app-debug.apk.sha256
-          echo "Verified real APK, AndroidManifest.xml, Android signature, and all required arm64-v8a native libraries."
+          echo "Verified real APK, AndroidManifest.xml, Android signature, embedded Godot 4.8.0 (libgodot_android.so), and all llama.cpp arm64-v8a native libraries."
 
       - name: Upload Failure Logs on Build Error
         if: failure()

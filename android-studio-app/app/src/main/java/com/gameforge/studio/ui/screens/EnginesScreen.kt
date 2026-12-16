@@ -10,8 +10,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.gameforge.studio.data.EngineType
+import com.gameforge.studio.data.ModelLifecycleState
 import com.gameforge.studio.ui.components.*
 import com.gameforge.studio.ui.state.StudioViewModel
 import com.gameforge.studio.ui.theme.AgentViolet
@@ -30,6 +32,14 @@ fun EnginesScreen(
     val modelState by viewModel.modelState.collectAsState()
     val modelSpec by viewModel.modelSpec.collectAsState()
 
+    val modelBadgeTone = when (modelState.lifecycleState) {
+        ModelLifecycleState.LOADED -> SemanticTone.SUCCESS
+        ModelLifecycleState.READY -> SemanticTone.INFO
+        ModelLifecycleState.DOWNLOADING, ModelLifecycleState.VERIFYING, ModelLifecycleState.LOADING -> SemanticTone.WARNING
+        ModelLifecycleState.ERROR -> SemanticTone.ERROR
+        ModelLifecycleState.NOT_DOWNLOADED -> SemanticTone.WARNING
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(
@@ -40,11 +50,11 @@ fun EnginesScreen(
         ),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Section 1: Real Local AI Coding Model (Qwen2.5-Coder GGUF + llama.cpp)
+        // Section 1: Persistent Local AI Coding Model (Qwen2.5-Coder GGUF + llama.cpp)
         item {
             SectionHeader(
                 title = "Local AI Coding Model",
-                subtitle = "On-device GGUF inference via native arm64-v8a llama.cpp"
+                subtitle = "Persistent filesDir/models/ storage · Verified once & restored offline across restarts"
             )
             Spacer(Modifier.height(8.dp))
             StudioSurfaceCard(padding = layout.cardPadding) {
@@ -62,8 +72,8 @@ fun EnginesScreen(
                         )
                     }
                     StatusIndicatorLabel(
-                        label = if (modelState.isReady) "Verified" else "Pending",
-                        tone = if (modelState.isReady) SemanticTone.SUCCESS else SemanticTone.WARNING
+                        label = modelState.lifecycleState.label,
+                        tone = modelBadgeTone
                     )
                 }
 
@@ -80,12 +90,33 @@ fun EnginesScreen(
                     fontFamily = FontFamily.Monospace
                 )
 
-                if (modelState.isReady) {
+                if (modelState.sha256Verified) {
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        text = "SHA-256 verified · Real inference latency: ${modelState.inferenceLatencyMs} ms",
+                        text = buildString {
+                            append("Permanent GGUF verified (${modelState.downloadedBytes / (1024 * 1024)} MB)")
+                            if (modelState.verifiedSha256.isNotBlank()) {
+                                append(" · SHA-256: ${modelState.verifiedSha256.take(16)}…")
+                            }
+                            if (modelState.inferenceVerified) {
+                                append(" · Latency: ${modelState.inferenceLatencyMs} ms")
+                            }
+                        },
                         style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
                         color = MaterialTheme.colorScheme.secondary
+                    )
+                }
+
+                if (modelState.modelFilePath.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "Storage: ${modelState.modelFilePath}",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
 
@@ -104,31 +135,46 @@ fun EnginesScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     PrimaryActionButton(
-                        text = when {
-                            modelState.isReady -> "Re-Verify Model"
-                            modelState.memoryWarning != null -> "Acknowledge & Download"
-                            else -> "Download & Verify Model"
+                        text = when (modelState.lifecycleState) {
+                            ModelLifecycleState.LOADED -> "Loaded & Ready (Reload)"
+                            ModelLifecycleState.READY -> "Load Model into RAM"
+                            ModelLifecycleState.DOWNLOADING -> "Downloading..."
+                            ModelLifecycleState.VERIFYING -> "Verifying..."
+                            ModelLifecycleState.LOADING -> "Loading..."
+                            else -> if (modelState.memoryWarning != null) "Acknowledge & Download" else "Download & Verify Model"
                         },
-                        icon = Icons.Rounded.Download,
+                        icon = when (modelState.lifecycleState) {
+                            ModelLifecycleState.LOADED, ModelLifecycleState.READY -> Icons.Rounded.Memory
+                            else -> Icons.Rounded.Download
+                        },
+                        enabled = !modelState.downloading &&
+                            modelState.lifecycleState != ModelLifecycleState.VERIFYING &&
+                            modelState.lifecycleState != ModelLifecycleState.LOADING,
                         onClick = { viewModel.downloadAiModel(acknowledgeWarning = modelState.memoryWarning != null) },
                         modifier = Modifier.weight(1f)
                     )
-                    if (modelState.progress > 0f && !modelState.isReady) {
+                    if (modelState.downloading) {
                         SecondaryActionButton(
                             text = "Pause",
                             icon = Icons.Rounded.Pause,
                             onClick = { viewModel.pauseAiModelDownload() }
+                        )
+                    } else if (modelState.downloadedBytes > 0L || modelState.modelFilePath.isNotBlank()) {
+                        SecondaryActionButton(
+                            text = "Delete",
+                            icon = Icons.Rounded.Delete,
+                            onClick = { viewModel.deleteLocalAiModel() }
                         )
                     }
                 }
             }
         }
 
-        // Section 2: Real Godot 4 Engine Integration
+        // Section 2: Embedded Godot 4.8.0 In-App Runtime + External Editor/Export Tools
         item {
             SectionHeader(
-                title = "Godot Engine Runtime (Primary)",
-                subtitle = "Verified against installed Android package & official GitHub releases",
+                title = "Godot 4.8.0 Engine Runtime (Embedded + External)",
+                subtitle = "In-app libgodot_android.so preview bundled · Optional external editor & export templates",
                 actionLabel = "Refresh",
                 onAction = { viewModel.refreshEngines() }
             )
@@ -141,24 +187,29 @@ fun EnginesScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Godot Engine ${godotStatus.detectedVersion}",
+                            text = "Godot Engine 4.8.0-stable (Embedded)",
                             style = MaterialTheme.typography.titleMedium
                         )
                         Text(
-                            text = godotStatus.downloadStatus,
+                            text = "In-app runtime runs games directly inside GAMEFORGE AI STUDIO without leaving the app.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                     StatusIndicatorLabel(
-                        label = if (godotStatus.isEngineReady) "Engine Ready" else "Not Installed",
-                        tone = if (godotStatus.isEngineReady) SemanticTone.SUCCESS else SemanticTone.WARNING
+                        label = "In-App Ready",
+                        tone = SemanticTone.SUCCESS
                     )
                 }
 
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    text = "Android Editor Package: ${if (godotStatus.editorPackageInstalled) "Installed (${godotStatus.installedPackageVersion})" else "Not Installed (org.godotengine.editor.v4)"}",
+                    text = "Embedded Preview Library: org.godotengine:godot:4.8.0.stable (arm64-v8a)",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace
+                )
+                Text(
+                    text = "External Editor APK: ${if (godotStatus.editorPackageInstalled) "Installed (${godotStatus.installedPackageVersion})" else "Optional (org.godotengine.editor.v4)"}",
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontFamily.Monospace
                 )
@@ -183,32 +234,30 @@ fun EnginesScreen(
                 }
 
                 Spacer(Modifier.height(14.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        PrimaryActionButton(
-                            text = if (godotStatus.editorApkCachedPath != null) "Install Godot APK" else "Download Godot APK",
-                            icon = Icons.Rounded.Download,
-                            containerColor = StudioBlue,
-                            enabled = !godotStatus.isDownloading && (godotStatus.editorApkCachedPath != null || engines.any { it.type == EngineType.GODOT && it.primaryDownloadUrl != null }),
-                            onClick = {
-                                if (godotStatus.editorApkCachedPath != null) {
-                                    viewModel.installCachedGodotApk()
-                                } else {
-                                    viewModel.downloadGodotEditor()
-                                }
-                            },
-                            modifier = Modifier.weight(1f)
-                        )
-                        SecondaryActionButton(
-                            text = "Templates",
-                            icon = Icons.Rounded.CloudUpload,
-                            enabled = !godotStatus.isDownloading && engines.any { it.type == EngineType.GODOT && it.exportTemplatesUrl != null },
-                            onClick = { viewModel.downloadGodotTemplates() }
-                        )
-                    }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    PrimaryActionButton(
+                        text = if (godotStatus.editorApkCachedPath != null) "Install Editor APK" else "External Godot APK",
+                        icon = Icons.Rounded.Download,
+                        containerColor = StudioBlue,
+                        enabled = !godotStatus.isDownloading && (godotStatus.editorApkCachedPath != null || engines.any { it.type == EngineType.GODOT && it.primaryDownloadUrl != null }),
+                        onClick = {
+                            if (godotStatus.editorApkCachedPath != null) {
+                                viewModel.installCachedGodotApk()
+                            } else {
+                                viewModel.downloadGodotEditor()
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                    SecondaryActionButton(
+                        text = "Templates",
+                        icon = Icons.Rounded.CloudUpload,
+                        enabled = !godotStatus.isDownloading && engines.any { it.type == EngineType.GODOT && it.exportTemplatesUrl != null },
+                        onClick = { viewModel.downloadGodotTemplates() }
+                    )
                 }
             }
         }
@@ -245,13 +294,13 @@ fun EnginesScreen(
                 ) {
                     Text("${engine.name} (${engine.stableVersion})", style = MaterialTheme.typography.titleSmall)
                     StatusIndicatorLabel(
-                        label = engine.installStatus,
-                        tone = if (engine.type == EngineType.GODOT && godotStatus.isEngineReady) SemanticTone.SUCCESS else SemanticTone.INFO
+                        label = if (engine.type == EngineType.GODOT) "Embedded 4.8.0" else engine.installStatus,
+                        tone = if (engine.type == EngineType.GODOT) SemanticTone.SUCCESS else SemanticTone.INFO
                     )
                 }
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "Android Editor: ${if (engine.androidEditorSupported) "Supported Natively" else "Desktop / CI Build Agent Only"}",
+                    text = "Android Runtime: ${if (engine.androidEditorSupported) "Embedded In-App + Native APK" else "Desktop / CI Build Agent Only"}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

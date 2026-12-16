@@ -32,6 +32,7 @@ fun GamePreviewScreen(
 ) {
     val ui by viewModel.uiState.collectAsState()
     val session by viewModel.previewSession.collectAsState()
+    val godotStatus by viewModel.godotStatus.collectAsState()
     val ext = LocalStudioColors.current
 
     LaunchedEffect(ui.activeProject?.id) {
@@ -58,7 +59,7 @@ fun GamePreviewScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(session.projectName.ifBlank { "Active Project" }, style = MaterialTheme.typography.titleMedium)
                         Text(
-                            text = "Godot Runtime: ${session.engineVersion} · Scene: ${session.mainScenePath}",
+                            text = "Runtime: ${session.engineVersion} · Scene: ${session.mainScenePath}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -74,11 +75,11 @@ fun GamePreviewScreen(
                 }
 
                 Spacer(Modifier.height(14.dp))
-                // Viewport Runtime Panel (never fakes running state or shows a static video)
+                // Embedded In-App Godot 4.8.0 Viewport Launcher Card
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(if (session.isFullscreen) 320.dp else 185.dp)
+                        .height(if (session.isFullscreen) 320.dp else 190.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(ext.codeBackground)
                         .padding(16.dp),
@@ -92,22 +93,21 @@ fun GamePreviewScreen(
                             imageVector = Icons.Rounded.SportsEsports,
                             contentDescription = null,
                             tint = if (session.isRunning) ext.success else StudioBlue,
-                            modifier = Modifier.size(36.dp)
+                            modifier = Modifier.size(38.dp)
                         )
                         Text(
                             text = when {
-                                session.isRunning -> "Running in Godot Android Runtime"
-                                session.projectGodotExists && session.godotInstalled -> "Verified Godot 4 Project Ready to Launch"
-                                !session.projectGodotExists -> "project.godot Missing in Workspace"
-                                else -> "Godot Android Runtime Required for Real 3D Execution"
+                                session.isRunning -> "Embedded Godot 4.8.0 Runtime Active"
+                                session.projectGodotExists -> "Verified Godot 4.8.0 Project Ready In-App"
+                                else -> "project.godot Missing in Workspace"
                             },
                             style = MaterialTheme.typography.titleSmall,
                             color = ext.codeForeground
                         )
                         Text(
-                            text = "Uses verified FileProvider URI handoff to org.godotengine.editor.v4 (no fake video preview).",
+                            text = "Runs directly inside GAMEFORGE AI STUDIO via embedded libgodot_android.so (org.godotengine:godot:4.8.0.stable) in an isolated preview process — no external app switch required.",
                             style = MaterialTheme.typography.bodySmall,
-                            color = ext.codeForeground.copy(alpha = 0.72f)
+                            color = ext.codeForeground.copy(alpha = 0.78f)
                         )
                     }
                 }
@@ -118,9 +118,10 @@ fun GamePreviewScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     PrimaryActionButton(
-                        text = if (session.isRunning) "Restart" else "Run in Godot",
+                        text = if (session.isRunning) "Restart In-App" else "Play Inside GAMEFORGE",
                         icon = if (session.isRunning) Icons.Rounded.Refresh else Icons.Rounded.PlayArrow,
                         containerColor = StudioBlue,
+                        enabled = session.projectGodotExists,
                         onClick = {
                             if (session.isRunning) viewModel.restartPreview() else viewModel.launchPreview()
                         },
@@ -148,12 +149,22 @@ fun GamePreviewScreen(
                         onClick = { viewModel.repairActiveProjectManifest() },
                         modifier = Modifier.fillMaxWidth()
                     )
-                } else if (!session.godotInstalled) {
+                } else {
                     Spacer(Modifier.height(10.dp))
                     SecondaryActionButton(
-                        text = "Install Real Godot Android Runtime (Engines Tab)",
-                        icon = Icons.Rounded.Download,
-                        onClick = { onNavigateTab(StudioTab.ENGINES) },
+                        text = if (godotStatus.editorPackageInstalled) {
+                            "Open in External Godot Editor (${godotStatus.installedPackageVersion})"
+                        } else {
+                            "Optional: Install External Godot Editor (Engines Tab)"
+                        },
+                        icon = if (godotStatus.editorPackageInstalled) Icons.Rounded.OpenInNew else Icons.Rounded.Download,
+                        onClick = {
+                            if (godotStatus.editorPackageInstalled) {
+                                viewModel.openExternalGodotEditor()
+                            } else {
+                                onNavigateTab(StudioTab.ENGINES)
+                            }
+                        },
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
@@ -166,7 +177,7 @@ fun GamePreviewScreen(
         }
 
         item {
-            SectionHeader(title = "Runtime & Validation Log", subtitle = "Unified WorkspaceManager diagnostics")
+            SectionHeader(title = "Godot 4.8.0 Validation & Runtime Log", subtitle = "Deep GDScript/TSCN/Manifest preflight")
         }
         items(session.logs) { line ->
             Text(

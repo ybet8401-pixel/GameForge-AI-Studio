@@ -22,10 +22,13 @@ data class StudioUiState(
     val activeFiles: List<ProjectFileRecord> = emptyList(),
     val activeValidation: ValidationReport? = null,
     val snapshots: List<ProjectVersionSnapshot> = emptyList(),
+    val conversationMessages: List<ConversationMessage> = emptyList(),
+    val savedPlan: PersistedProjectPlan? = null,
     val deviceHealth: DeviceHealthReport? = null,
     val usedStorageMb: Long = 0L,
     val gitHubConfig: GitHubActionsConfig = GitHubActionsConfig(),
     val latestWorkflowRun: WorkflowRunStatus? = null,
+    val groqTesting: Boolean = false,
     val buildRunning: Boolean = false,
     val buildLogs: List<String> = emptyList(),
     val buildArtifact: ApkBuildArtifact? = null,
@@ -39,7 +42,11 @@ data class StudioUiState(
 )
 
 /**
- * Central StateFlow coordinator wiring all modular GAMEFORGE AI STUDIO managers cleanly.
+ * Central StateFlow coordinator wiring all modular GAMEFORGE AI STUDIO managers cleanly:
+ * - Persistent ModelRepository (DataStore + filesDir/models/ + SHA-256/GGUF verification)
+ * - Hybrid Groq Cloud API + Local Qwen2.5-Coder 3B + 22 sandboxed tools
+ * - Isolated per-game persistent workspaces (conversation_history.json, project_plan.json)
+ * - In-app embedded Godot 4.8.0 preview runtime (GodotRuntimePreviewActivity)
  */
 class StudioViewModel(appContext: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -48,12 +55,14 @@ class StudioViewModel(appContext: Context) {
     val workspaceManager = WorkspaceManager(appContext)
     val deviceCompatibilityManager = DeviceCompatibilityManager(appContext)
     val historyManager = ProjectHistoryManager(workspaceManager)
+    val projectSessionStore = ProjectSessionStore(workspaceManager)
     val projectManager = ProjectManager(workspaceManager, historyManager)
 
     private val nativeLlamaEngine = LlamaInferenceEngine()
     val aiInferenceEngine = AIInferenceEngine(nativeLlamaEngine, deviceCompatibilityManager)
-    private val modelDownloadManager = ModelDownloadManager(appContext, nativeLlamaEngine)
-    val aiModelManager = AIModelManager(modelDownloadManager, deviceCompatibilityManager)
+    val modelRepository = ModelRepository(appContext, nativeLlamaEngine)
+    val aiModelManager = AIModelManager(modelRepository, deviceCompatibilityManager)
+    val groqApiClient = GroqApiClient(appContext)
 
     val assetManager = AssetManager(workspaceManager)
     val godotManager = GodotManager(appContext, workspaceManager)
@@ -70,14 +79,23 @@ class StudioViewModel(appContext: Context) {
         historyManager = historyManager,
         errorRecoveryManager = errorRecoveryManager,
         assetManager = assetManager,
+        godotBridge = godotExecutionBridge,
+        sessionStore = projectSessionStore,
+        groqApiClient = groqApiClient
+    )
+    val previewManager = PreviewManager(
+        context = appContext,
+        workspaceManager = workspaceManager,
+        projectManager = projectManager,
+        godotManager = godotManager,
         godotBridge = godotExecutionBridge
     )
-    val previewManager = PreviewManager(appContext, workspaceManager, projectManager, godotManager)
     val gitHubActionsManager = GitHubActionsManager(appContext)
     val buildManager = BuildManager(appContext, workspaceManager, godotManager, gitHubActionsManager)
 
     val modelState: StateFlow<ModelDownloadState> = aiModelManager.state
     val modelSpec: StateFlow<AiModelSpec> = aiModelManager.spec
+    val groqConfig: StateFlow<GroqConfig> = groqApiClient.config
     val engines: StateFlow<List<GameEngineInfo>> = engineManager.engines
     val enginesLoading: StateFlow<Boolean> = engineManager.loading
     val enginesError: StateFlow<String?> = engineManager.error
@@ -121,7 +139,7 @@ class StudioViewModel(appContext: Context) {
             category = category
         )
         _uiState.value = _uiState.value.copy(
-            activities = (listOf(item) + _uiState.value.activities).take(20)
+            activities = (listOf(item) + _uiState.value.activities).take(25)
         )
     }
 
@@ -129,8 +147,9 @@ class StudioViewModel(appContext: Context) {
         val defaultProject = projectManager.ensureDefaultProjectExists()
         refreshAllState(preferredProjectId = defaultProject.id)
         scope.launch {
-            engineManager.refreshEngines()
+            // Immediately restore persisted local GGUF model state BEFORE network refresh
             aiModelManager.refreshMetadataAndLocalStatus()
+            engineManager.refreshEngines()
             refreshDeviceAndStorage()
         }
     }
@@ -156,6 +175,8 @@ class StudioViewModel(appContext: Context) {
         val files = if (active != null) workspaceManager.listProjectEntries(active.id, includeDirectories = true) else emptyList()
         val validation = if (active != null) workspaceManager.validateProject(active.id) else null
         val snapshots = if (active != null) historyManager.listSnapshots(active.id) else emptyList()
+        val conversation = if (active != null) projectSessionStore.loadConversation(active.id) else emptyList()
+        val savedPlan = if (active != null) projectSessionStore.loadPlan(active.id) else null
         if (active != null) previewManager.inspectProjectForPreview(active.id)
 
         _uiState.value = _uiState.value.copy(
@@ -163,7 +184,9 @@ class StudioViewModel(appContext: Context) {
             activeProject = active,
             activeFiles = files,
             activeValidation = validation,
-            snapshots = snapshots
+            snapshots = snapshots,
+            conversationMessages = conversation,
+            savedPlan = savedPlan
         )
         refreshDeviceAndStorage()
     }
@@ -180,7 +203,7 @@ class StudioViewModel(appContext: Context) {
     }
 
     fun createNewProject(name: String, genre: String, description: String) {
-        val godotVer = godotStatus.value.detectedVersion.takeIf { it != "Not Resolved" } ?: "4.3-stable"
+        val godotVer = godotStatus.value.detectedVersion.takeIf { it != "Not Resolved" } ?: "4.8-stable"
         projectManager.createProject(
             displayName = name,
             genre = genre,
@@ -190,7 +213,7 @@ class StudioViewModel(appContext: Context) {
             refreshAllState(preferredProjectId = created.id)
             openFileInEditor("project.godot")
             recordActivity("Created project", "${created.name} (project.godot verified)", "Project")
-            _uiState.value = _uiState.value.copy(bannerMessage = "Created '${created.name}' in GAMEFORGE_PROJECTS/${created.id}")
+            _uiState.value = _uiState.value.copy(bannerMessage = "Created isolated workspace GAMEFORGE_PROJECTS/${created.id}")
         }.onFailure { err ->
             _uiState.value = _uiState.value.copy(bannerMessage = "Failed to create project: ${err.message}")
         }
@@ -329,15 +352,80 @@ class StudioViewModel(appContext: Context) {
         }
     }
 
+    // ---- Local GGUF Model Lifecycle (Persistent ModelRepository) ----
+
     fun downloadAiModel(acknowledgeWarning: Boolean) {
         aiModelManager.startOrResumeDownload(scope, acknowledgeWarning)
-        recordActivity("AI model download", modelSpec.value.displayName, "AI")
+        recordActivity("AI model action", modelSpec.value.displayName, "AI")
     }
 
     fun pauseAiModelDownload() {
         aiModelManager.pauseDownload()
         recordActivity("Paused model download", "Partial .part file preserved for resume", "AI")
     }
+
+    fun deleteLocalAiModel() {
+        scope.launch {
+            aiModelManager.deleteLocalModel()
+            refreshDeviceAndStorage()
+            recordActivity("Deleted local model", modelSpec.value.filename, "AI")
+            _uiState.value = _uiState.value.copy(bannerMessage = "Local GGUF model deleted from permanent storage.")
+        }
+    }
+
+    // ---- Hybrid Groq Cloud API Integration ----
+
+    fun saveGroqApiKey(rawKey: String) {
+        val trimmed = rawKey.trim()
+        if (trimmed.isEmpty()) {
+            _uiState.value = _uiState.value.copy(bannerMessage = "Please enter a non-empty Groq API key.")
+            return
+        }
+        groqApiClient.saveApiKey(trimmed)
+        recordActivity("Groq API key saved", "Encrypted in Android Keystore", "AI")
+        _uiState.value = _uiState.value.copy(bannerMessage = "Groq API key encrypted & saved. Tap 'Test Connection' to verify.")
+    }
+
+    fun testGroqConnection(overrideApiKey: String? = null) {
+        if (_uiState.value.groqTesting) return
+        _uiState.value = _uiState.value.copy(groqTesting = true)
+        scope.launch {
+            val result = groqApiClient.testConnectionAndFetchModels(overrideApiKey)
+            _uiState.value = _uiState.value.copy(groqTesting = false)
+            result.onSuccess { models ->
+                recordActivity("Groq verified", "${models.size} live models fetched", "AI")
+                _uiState.value = _uiState.value.copy(
+                    bannerMessage = "Groq connected! Discovered ${models.size} live models."
+                )
+            }.onFailure { err ->
+                _uiState.value = _uiState.value.copy(
+                    bannerMessage = "Groq connection failed: ${err.message}"
+                )
+            }
+        }
+    }
+
+    fun selectGroqModel(modelId: String) {
+        groqApiClient.selectModel(modelId)
+        recordActivity("Selected Groq model", modelId, "AI")
+    }
+
+    fun setGroqEnabled(enabled: Boolean) {
+        groqApiClient.setEnabled(enabled)
+        recordActivity(
+            "Hybrid AI Mode",
+            if (enabled) "Groq Cloud + Local Qwen2.5-Coder" else "Local Qwen2.5-Coder Only",
+            "AI"
+        )
+    }
+
+    fun deleteGroqApiKey() {
+        groqApiClient.deleteApiKey()
+        recordActivity("Deleted Groq API key", "Removed from Android Keystore", "AI")
+        _uiState.value = _uiState.value.copy(bannerMessage = "Groq API key permanently removed.")
+    }
+
+    // ---- Godot Engine Management ----
 
     fun refreshEngines() {
         scope.launch { engineManager.refreshEngines() }
@@ -379,6 +467,39 @@ class StudioViewModel(appContext: Context) {
             .onFailure { err -> _uiState.value = _uiState.value.copy(bannerMessage = err.message) }
     }
 
+    // ---- Autonomous AI Game Development (Isolated Workspaces vs In-Place Edit) ----
+
+    /**
+     * Creates a brand-new isolated project workspace for each new game so games never collide,
+     * switches activeProject to it, and executes the full 11-phase agent pipeline.
+     */
+    fun runAiNewGameInFreshWorkspace(prompt: String) {
+        val trimmed = prompt.trim()
+        if (trimmed.isEmpty()) return
+        val label = deriveWorkspaceTitle(trimmed)
+        val godotVer = godotStatus.value.detectedVersion.takeIf { it != "Not Resolved" } ?: "4.8-stable"
+        val createdResult = projectManager.createProject(
+            displayName = label,
+            genre = "AI Generated 3D/2D Game",
+            description = trimmed.take(240),
+            engineVersion = godotVer
+        )
+        val targetProject = createdResult.getOrElse { err ->
+            _uiState.value = _uiState.value.copy(bannerMessage = "Could not create isolated workspace: ${err.message}")
+            return
+        }
+        refreshAllState(preferredProjectId = targetProject.id)
+        activeAgentJob?.cancel()
+        activeAgentJob = scope.launch {
+            recordActivity("New Isolated AI Game", "${targetProject.name} (${targetProject.id})", "AI")
+            gameDevelopmentAgent.generateGameFromPrompt(targetProject.id, trimmed)
+            refreshAllState(targetProject.id)
+        }
+    }
+
+    /**
+     * Generates/rebuilds inside the currently selected project workspace.
+     */
     fun runAiGameGeneration(prompt: String) {
         val active = _uiState.value.activeProject ?: return
         activeAgentJob?.cancel()
@@ -389,6 +510,9 @@ class StudioViewModel(appContext: Context) {
         }
     }
 
+    /**
+     * Modifies ONLY the currently active project in-place, preserving all existing files & history.
+     */
     fun runAiIncrementalEdit(modificationPrompt: String) {
         val active = _uiState.value.activeProject ?: return
         activeAgentJob?.cancel()
@@ -399,6 +523,15 @@ class StudioViewModel(appContext: Context) {
         }
     }
 
+    private fun deriveWorkspaceTitle(prompt: String): String {
+        val latinWords = Regex("[A-Za-z0-9]+").findAll(prompt).map { it.value }.take(3).toList()
+        if (latinWords.isNotEmpty()) {
+            return latinWords.joinToString(" ").replaceFirstChar { it.uppercase() }
+        }
+        val suffix = (System.currentTimeMillis() % 10_000L).toString().padStart(4, '0')
+        return "GameForge_$suffix"
+    }
+
     fun pauseAgent() = gameDevelopmentAgent.pause()
     fun resumeAgent() = gameDevelopmentAgent.resume()
     fun cancelAgent() {
@@ -406,10 +539,19 @@ class StudioViewModel(appContext: Context) {
         activeAgentJob = null
     }
 
+    // ---- In-App Embedded Godot 4.8.0 Preview + External Editor Handoff ----
+
     fun launchPreview() {
         val active = _uiState.value.activeProject ?: return
         previewManager.startPreview(active.id)
-            .onSuccess { recordActivity("Launched Godot preview", active.name, "Engine") }
+            .onSuccess { recordActivity("Launched Embedded Godot 4.8.0", active.name, "Engine") }
+            .onFailure { err -> _uiState.value = _uiState.value.copy(bannerMessage = err.message) }
+    }
+
+    fun openExternalGodotEditor() {
+        val active = _uiState.value.activeProject ?: return
+        previewManager.openInExternalGodotEditor(active.id)
+            .onSuccess { recordActivity("Opened in External Godot Editor", active.name, "Engine") }
             .onFailure { err -> _uiState.value = _uiState.value.copy(bannerMessage = err.message) }
     }
 
@@ -420,6 +562,8 @@ class StudioViewModel(appContext: Context) {
     }
 
     fun togglePreviewFullscreen() = previewManager.toggleFullscreen()
+
+    // ---- APK Build & GitHub Actions ----
 
     fun runApkBuild() {
         val active = _uiState.value.activeProject ?: return

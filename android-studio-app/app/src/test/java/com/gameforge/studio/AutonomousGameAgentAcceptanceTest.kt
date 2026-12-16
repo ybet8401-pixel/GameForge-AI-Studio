@@ -1,11 +1,19 @@
 package com.gameforge.studio
 
+import com.gameforge.studio.core.AgentMonitorState
 import com.gameforge.studio.core.AgentToolRegistry
 import com.gameforge.studio.core.AssetManager
 import com.gameforge.studio.core.GodotExecutionBridge
+import com.gameforge.studio.core.GroqApiClient
+import com.gameforge.studio.core.ModelRepository
+import com.gameforge.studio.core.ProjectSessionStore
 import com.gameforge.studio.data.AgentToolCall
+import com.gameforge.studio.data.GameCreationPhase
+import com.gameforge.studio.data.GameDesignPlan
+import com.gameforge.studio.data.TaskExecutionState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -17,8 +25,8 @@ class AutonomousGameAgentAcceptanceTest {
     val tempFolder = TemporaryFolder()
 
     @Test
-    fun allSixteenSandboxedToolsRegisteredAndUnauthorizedToolsBlocked() {
-        assertEquals(16, AgentToolRegistry.ALLOWED_TOOLS.size)
+    fun allTwentyTwoSandboxedToolsRegisteredAndUnauthorizedToolsBlocked() {
+        assertEquals(24, AgentToolRegistry.ALLOWED_TOOLS.size) // 22 canonical tools + 2 backward-compatible aliases (create_folder, fix_errors)
         val registry = AgentToolRegistry(projectRootProvider = { File(tempFolder.root, it) })
 
         val shellAttempt = registry.executeTool("sec_test", AgentToolCall("bash", mapOf("cmd" to "rm -rf /")))
@@ -29,6 +37,138 @@ class AutonomousGameAgentAcceptanceTest {
             AgentToolCall("write_file", mapOf("path" to "../../escape.txt", "content" to "blocked"))
         )
         assertFalse("Path traversal outside workspace must be blocked", traversalAttempt.success)
+    }
+
+    @Test
+    fun unlimitedMultiFileCreationAndDependencySafeDeleteAndRenameWorkRealistically() {
+        val projectRoot = File(tempFolder.root, "large_game").apply { mkdirs() }
+        val registry = AgentToolRegistry(projectRootProvider = { projectRoot })
+
+        assertTrue(registry.executeTool("large_game", AgentToolCall("create_project", mapOf("name" to "LargeOpenWorld"))).success)
+
+        // Create >30 files across arbitrary nested folders to prove NO fixed 6/20/50 cap exists
+        for (i in 1..32) {
+            val subDir = "scripts/systems/module_${i % 4}"
+            assertTrue(registry.executeTool("large_game", AgentToolCall("create_directory", mapOf("path" to subDir))).success)
+            val scriptPath = "$subDir/system_$i.gd"
+            val res = registry.executeTool(
+                "large_game",
+                AgentToolCall("create_file", mapOf("path" to scriptPath, "content" to "extends Node\nvar module_id: int = $i\n"))
+            )
+            assertTrue("Expected creation of $scriptPath to succeed", res.success)
+        }
+
+        val listed = registry.executeTool("large_game", AgentToolCall("list_files", mapOf("path" to "scripts/systems")))
+        assertTrue(listed.success)
+        assertTrue("Expected all 32 generated scripts to be listed", listed.output.contains("system_32.gd"))
+
+        // Create resource file
+        val resFile = registry.executeTool(
+            "large_game",
+            AgentToolCall("create_resource", mapOf("path" to "resources/car_stats.tres", "content" to "[gd_resource type=\"Resource\" format=3]\n"))
+        )
+        assertTrue(resFile.success)
+
+        // Rename file
+        val renameRes = registry.executeTool(
+            "large_game",
+            AgentToolCall("rename_file", mapOf("old_path" to "scripts/systems/module_1/system_1.gd", "new_path" to "scripts/systems/module_1/renamed_1.gd"))
+        )
+        assertTrue(renameRes.success)
+        assertTrue(File(projectRoot, "scripts/systems/module_1/renamed_1.gd").exists())
+
+        // Reference a script from a scene, then verify delete_file blocks unsafe deletion
+        val refScene = """
+            [gd_scene load_steps=2 format=3]
+            [ext_resource type="Script" path="res://scripts/systems/module_1/renamed_1.gd" id="1_ref"]
+            [node name="RefNode" type="Node"]
+            script = ExtResource("1_ref")
+        """.trimIndent() + "\n"
+        assertTrue(registry.executeTool("large_game", AgentToolCall("create_scene", mapOf("path" to "scenes/RefScene.tscn", "content" to refScene))).success)
+
+        val blockedDelete = registry.executeTool("large_game", AgentToolCall("delete_file", mapOf("path" to "scripts/systems/module_1/renamed_1.gd")))
+        assertFalse("delete_file must block deleting a file referenced by a scene unless force=true", blockedDelete.success)
+
+        val safeDelete = registry.executeTool("large_game", AgentToolCall("delete_file", mapOf("path" to "scripts/systems/module_2/system_2.gd")))
+        assertTrue("Unreferenced file deletion must succeed", safeDelete.success)
+    }
+
+    @Test
+    fun projectSessionStorePersistsConversationAndPlanAcrossRestarts() {
+        val projectRoot = File(tempFolder.root, "persisted_game").apply { mkdirs() }
+        val store = ProjectSessionStore()
+
+        store.appendMessage("persisted_game", "user", "Build a 3D racing game", "Developer", explicitRoot = projectRoot)
+        store.appendMessage("persisted_game", "assistant", "Planned 3D vehicle physics & city", "Groq + Local", explicitRoot = projectRoot)
+        store.savePlan(
+            projectId = "persisted_game",
+            plan = GameDesignPlan(title = "Apex Racer", genre = "3D Racing", worldSetting = "Open City"),
+            lastCompletedPhase = GameCreationPhase.WORLD_AND_SCENE_CONSTRUCTION,
+            explicitRoot = projectRoot
+        )
+
+        // Simulate app restart with a fresh ProjectSessionStore instance
+        val reloadedStore = ProjectSessionStore()
+        val messages = reloadedStore.loadConversation("persisted_game", explicitRoot = projectRoot)
+        assertEquals(2, messages.size)
+        assertEquals("Build a 3D racing game", messages[0].content)
+
+        val reloadedPlan = reloadedStore.loadPlan("persisted_game", explicitRoot = projectRoot)
+        assertNotNull(reloadedPlan)
+        assertEquals("Apex Racer", reloadedPlan?.plan?.title)
+        assertEquals(GameCreationPhase.WORLD_AND_SCENE_CONSTRUCTION.name, reloadedPlan?.lastCompletedPhase)
+    }
+
+    @Test
+    fun modelRepositoryGgufMagicAndSha256VerificationWorkDeterministically() {
+        val validGguf = File(tempFolder.root, "valid.gguf")
+        validGguf.writeBytes(byteArrayOf('G'.code.toByte(), 'G'.code.toByte(), 'U'.code.toByte(), 'F'.code.toByte(), 3, 0, 0, 0))
+        assertTrue("Valid GGUF header must pass", ModelRepository.hasValidGgufMagic(validGguf))
+
+        val hash = ModelRepository.computeSha256(validGguf)
+        assertEquals(64, hash.length)
+
+        val corruptGguf = File(tempFolder.root, "corrupt.gguf")
+        corruptGguf.writeText("not a gguf binary")
+        assertFalse("Corrupt file must fail GGUF header check", ModelRepository.hasValidGgufMagic(corruptGguf))
+    }
+
+    @Test
+    fun groqModelListParserFiltersNonChatModelsAndExtractsCapabilities() {
+        val samplePayload = """
+            {
+              "object": "list",
+              "data": [
+                {"id": "llama-3.3-70b-versatile", "owned_by": "Meta", "active": true, "context_window": 131072},
+                {"id": "whisper-large-v3", "owned_by": "OpenAI", "active": true, "context_window": 448},
+                {"id": "llama-3.2-11b-vision-preview", "owned_by": "Meta", "active": true, "context_window": 8192},
+                {"id": "deepseek-r1-distill-llama-70b", "owned_by": "DeepSeek", "active": true, "context_window": 131072}
+              ]
+            }
+        """.trimIndent()
+
+        val models = GroqApiClient.parseGroqModelsResponse(samplePayload)
+        assertEquals(3, models.size)
+        assertFalse("Whisper audio model must be filtered out", models.any { it.id.contains("whisper") })
+
+        val llama70b = models.first { it.id == "llama-3.3-70b-versatile" }
+        assertTrue(llama70b.supportsTools)
+        assertEquals(131072, llama70b.contextWindow)
+
+        val vision = models.first { it.id == "llama-3.2-11b-vision-preview" }
+        assertTrue(vision.supportsVision)
+
+        val r1 = models.first { it.id == "deepseek-r1-distill-llama-70b" }
+        assertTrue(r1.supportsReasoning)
+    }
+
+    @Test
+    fun liveMonitorInitialStateNeverShowsFalseCompletedFilesOrPhases() {
+        val initial = AgentMonitorState()
+        assertEquals(0, initial.completedTasks)
+        assertEquals(11, initial.phaseStatuses.size)
+        assertTrue("All phases must start QUEUED", initial.phaseStatuses.all { it.state == TaskExecutionState.QUEUED })
+        assertTrue("No pre-existing scaffold files may be falsely listed as COMPLETED before run", initial.files.isEmpty())
     }
 
     @Test
@@ -72,7 +212,7 @@ class AutonomousGameAgentAcceptanceTest {
     }
 
     @Test
-    fun godotExecutionBridgeCatchesGodot3LegacySyntaxAndFixErrorsResolvesIt() {
+    fun godotExecutionBridgeDiagnosesGodot3LegacySyntaxAndFixErrorResolvesIt() {
         val projectRoot = File(tempFolder.root, "legacy_fix_game").apply { mkdirs() }
         val bridge = GodotExecutionBridge()
         val registry = AgentToolRegistry(projectRootProvider = { projectRoot }, godotBridge = bridge)
@@ -89,20 +229,18 @@ class AutonomousGameAgentAcceptanceTest {
         """.trimIndent()
         assertTrue(registry.executeTool("legacy_fix_game", AgentToolCall("create_script", mapOf("path" to "scripts/bad.gd", "content" to badScript))).success)
 
-        val beforeVal = registry.executeTool("legacy_fix_game", AgentToolCall("validate_project"))
-        assertFalse("Validation must reject Godot 3 legacy syntax", beforeVal.success)
+        val diagRes = registry.executeTool("legacy_fix_game", AgentToolCall("diagnose_error"))
+        assertFalse("diagnose_error must report Godot 3 legacy issues", diagRes.success)
 
-        val fixRes = registry.executeTool("legacy_fix_game", AgentToolCall("fix_errors"))
-        assertTrue("fix_errors must repair legacy syntax into Godot 4", fixRes.success)
+        val fixRes = registry.executeTool("legacy_fix_game", AgentToolCall("fix_error"))
+        assertTrue("fix_error must repair legacy syntax into Godot 4", fixRes.success)
 
         val afterVal = registry.executeTool("legacy_fix_game", AgentToolCall("validate_project"))
-        assertTrue("Validation must pass after fix_errors", afterVal.success)
+        assertTrue("Validation must pass after fix_error", afterVal.success)
     }
 
     @Test
     fun section20AcceptanceTestCreatesComplete3DCharacterGameWithCollisionCameraLightAndMenu() {
-        // Exact Section 20 prompt verification:
-        // "أنشئ لعبة ثلاثية الأبعاد صغيرة تحتوي على أرضية، وبيئة مضاءة، وشخصية قابلة للحركة، وكاميرا تتبع الشخصية، ونظام تصادم، وقائمة رئيسية."
         val projectRoot = File(tempFolder.root, "Mini3DAdventure").apply { mkdirs() }
         val bridge = GodotExecutionBridge()
         val registry = AgentToolRegistry(projectRootProvider = { projectRoot }, godotBridge = bridge)

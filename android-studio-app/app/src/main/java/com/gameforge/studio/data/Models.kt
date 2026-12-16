@@ -26,15 +26,28 @@ data class AiModelSpec(
     val runtimeEngine: String = "llama.cpp (Android NDK arm64-v8a JNI)"
 )
 
+enum class ModelLifecycleState(val label: String) {
+    NOT_DOWNLOADED("Not Downloaded"),
+    DOWNLOADING("Downloading"),
+    VERIFYING("Verifying SHA-256"),
+    READY("Verified On Disk"),
+    LOADING("Loading Model"),
+    LOADED("Loaded & Ready"),
+    ERROR("Error")
+}
+
 @Serializable
 data class ModelDownloadState(
+    val lifecycleState: ModelLifecycleState = ModelLifecycleState.NOT_DOWNLOADED,
     val downloadedBytes: Long = 0L,
     val totalBytes: Long = 0L,
     val progress: Float = 0f,
-    val status: String = "Not Installed",
+    val status: String = "Not Downloaded",
     val downloading: Boolean = false,
     val paused: Boolean = false,
     val sha256Verified: Boolean = false,
+    val verifiedSha256: String = "",
+    val modelFilePath: String = "",
     val inferenceVerified: Boolean = false,
     val inferenceLatencyMs: Long = 0L,
     val inferenceSampleOutput: String = "",
@@ -310,4 +323,49 @@ data class RecoveryLogEntry(
     val backupVersionId: String?,
     val recovered: Boolean,
     val summary: String
+)
+
+enum class TaskExecutionState(val label: String) {
+    QUEUED("QUEUED"),
+    RUNNING("RUNNING"),
+    COMPLETED("COMPLETED"),
+    FAILED("FAILED"),
+    SKIPPED("SKIPPED"),
+    BLOCKED("BLOCKED")
+}
+
+@Serializable
+data class PhaseStatusRecord(
+    val phase: GameCreationPhase,
+    val state: TaskExecutionState = TaskExecutionState.QUEUED,
+    val detail: String = ""
+)
+
+@Serializable
+data class ConversationMessage(
+    val id: String,
+    val role: String, // "user" | "assistant" | "system" | "tool"
+    val content: String,
+    val timestampEpochMs: Long,
+    val provider: String = "Local Qwen2.5-Coder"
+)
+
+@Serializable
+data class GroqModelInfo(
+    val id: String,
+    val ownedBy: String = "",
+    val contextWindow: Int = 8192,
+    val supportsTools: Boolean = false,
+    val supportsVision: Boolean = false
+)
+
+@Serializable
+data class GroqConfig(
+    val enabled: Boolean = false,
+    val apiKeyConfigured: Boolean = false,
+    val connectionVerified: Boolean = false,
+    val selectedModelId: String = "",
+    val availableModels: List<GroqModelInfo> = emptyList(),
+    val lastVerifiedEpochMs: Long = 0L,
+    val lastError: String? = null
 )

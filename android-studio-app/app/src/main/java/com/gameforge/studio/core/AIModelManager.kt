@@ -2,45 +2,36 @@ package com.gameforge.studio.core
 
 import com.gameforge.studio.data.AiModelSpec
 import com.gameforge.studio.data.ModelDownloadState
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.io.File
 
 /**
- * Coordinates AI model metadata discovery, on-disk verification, resumable download,
- * pause/cancel control, and real local inference testing.
+ * Coordinates local AI model lifecycle through persistent ModelRepository.
+ * Restores verified GGUF models from permanent storage immediately on startup without re-downloading.
  */
 class AIModelManager(
-    private val downloadManager: ModelDownloadManager,
+    val repository: ModelRepository,
     private val deviceCompatibilityManager: DeviceCompatibilityManager
 ) {
-    val state: StateFlow<ModelDownloadState> = downloadManager.state
-
-    private val _spec = MutableStateFlow(AiModelSpec())
-    val spec: StateFlow<AiModelSpec> = _spec.asStateFlow()
+    val state: StateFlow<ModelDownloadState> = repository.state
+    val spec: StateFlow<AiModelSpec> = repository.spec
 
     private var activeDownloadJob: Job? = null
 
     suspend fun refreshMetadataAndLocalStatus() {
-        downloadManager.fetchOfficialModelMetadata()
-            .onSuccess { fetched -> _spec.value = fetched }
-
-        val currentSpec = _spec.value
-        val existingModel = File(downloadManager.getModelsDir(), currentSpec.filename)
-        if (existingModel.exists() && existingModel.length() >= (currentSpec.expectedSizeBytes * 0.95).toLong() && !state.value.isReady) {
-            // Re-verify existing file on disk through real llama.cpp inference before marking Ready
-            downloadManager.downloadAndVerifyModel(currentSpec, acknowledgeLowMemoryWarning = true)
-        }
+        // 1. First restore already-downloaded permanent GGUF immediately (works offline!)
+        repository.restoreAndInspectLocalModel(autoLoadIfMemoryHealthy = true)
+        // 2. Refresh latest Hugging Face metadata in background without wiping local verified state
+        repository.refreshRemoteMetadata()
     }
 
     fun startOrResumeDownload(scope: CoroutineScope, acknowledgeLowMemoryWarning: Boolean = false) {
         if (activeDownloadJob?.isActive == true) return
         activeDownloadJob = scope.launch {
-            downloadManager.downloadAndVerifyModel(_spec.value, acknowledgeLowMemoryWarning)
+            repository.downloadOrLoadModel(acknowledgeLowMemoryWarning)
         }
     }
 
@@ -49,10 +40,15 @@ class AIModelManager(
         activeDownloadJob = null
     }
 
-    fun getMemoryCompatibilityWarning(): String? {
-        val health = deviceCompatibilityManager.inspectDevice()
-        return if (!health.canRunLocalLlm) health.recommendation else downloadManager.checkMemoryCompatibility(_spec.value)
+    suspend fun deleteLocalModel() {
+        pauseDownload()
+        repository.deleteModelManually()
     }
 
-    fun getModelFile(): File = File(downloadManager.getModelsDir(), _spec.value.filename)
+    fun getMemoryCompatibilityWarning(): String? {
+        val health = deviceCompatibilityManager.inspectDevice()
+        return if (!health.canRunLocalLlm) health.recommendation else repository.checkMemoryCompatibility(spec.value)
+    }
+
+    fun getModelFile(): File = repository.getModelFile()
 }

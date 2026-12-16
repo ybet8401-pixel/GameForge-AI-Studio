@@ -12,10 +12,10 @@ import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 
 /**
- * Sandboxed 16-tool execution engine for GAMEFORGE AUTONOMOUS GAME AGENT.
- * Strictly validates tool names against an explicit allowlist, blocks path traversal,
- * blocks arbitrary OS/shell commands, executes real file/asset/Godot operations,
- * and returns structured results back to the local AI model.
+ * Sandboxed 22-tool execution engine for GAMEFORGE AUTONOMOUS GAME AGENT.
+ * Zero fixed file-count limits — supports arbitrary nested subdirectories and files
+ * bounded only by device storage safety checks. Strictly enforces tool allowlist and
+ * workspace confinement (blocking path traversal and OS command injection).
  */
 class AgentToolRegistry(
     private val projectRootProvider: (String) -> File,
@@ -43,19 +43,25 @@ class AgentToolRegistry(
         return runCatching {
             when (tool) {
                 "create_project" -> handleCreateProject(projectRoot, projectId, call.arguments)
-                "create_folder" -> handleCreateFolder(projectRoot, call.arguments)
+                "create_directory", "create_folder" -> handleCreateDirectory(projectRoot, call.arguments)
+                "create_file" -> handleWriteFile(projectRoot, call.arguments, toolName = "create_file", failIfExists = true)
+                "read_file" -> handleReadFile(projectRoot, call.arguments)
+                "write_file" -> handleWriteFile(projectRoot, call.arguments, toolName = "write_file", failIfExists = false)
+                "modify_file" -> handleModifyFile(projectRoot, call.arguments)
+                "delete_file" -> handleDeleteFile(projectRoot, call.arguments)
+                "rename_file" -> handleRenameFile(projectRoot, call.arguments)
+                "list_files" -> handleListFiles(projectRoot, call.arguments)
+                "inspect_project" -> handleInspectProject(projectRoot)
                 "create_scene" -> handleCreateScene(projectRoot, call.arguments)
                 "create_script" -> handleCreateScript(projectRoot, call.arguments)
-                "read_file" -> handleReadFile(projectRoot, call.arguments)
-                "write_file" -> handleWriteFile(projectRoot, call.arguments)
-                "modify_file" -> handleModifyFile(projectRoot, call.arguments)
                 "create_material" -> handleCreateMaterial(projectRoot, call.arguments)
+                "create_resource" -> handleCreateResource(projectRoot, call.arguments)
                 "import_asset" -> handleImportAsset(projectRoot, call.arguments)
-                "inspect_project" -> handleInspectProject(projectRoot)
                 "validate_project" -> handleValidateProject(projectRoot)
                 "run_godot" -> handleRunGodot(projectId, projectRoot)
                 "read_engine_logs" -> handleReadEngineLogs(call.arguments)
-                "fix_errors" -> handleFixErrors(projectRoot, call.arguments)
+                "diagnose_error" -> handleDiagnoseError(projectRoot)
+                "fix_error", "fix_errors" -> handleFixErrors(projectRoot, call.arguments, tool)
                 "run_tests" -> handleRunTests(projectRoot)
                 "export_game" -> handleExportGame(projectRoot)
                 else -> error("Unhandled tool: $tool")
@@ -73,8 +79,11 @@ class AgentToolRegistry(
 
     private fun handleCreateProject(projectRoot: File, projectId: String, args: Map<String, String>): AgentToolExecutionRecord {
         val name = args["name"]?.trim().takeUnless { it.isNullOrBlank() } ?: projectId
-        listOf("scenes", "scripts", "assets/models", "assets/textures", "assets/materials", "assets/animations", "assets/audio", "shaders", "UI", "addons")
-            .forEach { File(projectRoot, it).mkdirs() }
+        listOf(
+            "scenes", "scripts", "assets/models", "assets/textures", "assets/materials",
+            "assets/animations", "assets/audio", "materials", "resources", "shaders",
+            "UI", "addons", "logs", "exports"
+        ).forEach { File(projectRoot, it).mkdirs() }
 
         writeSandboxed(projectRoot, "project.godot", ProjectManager.defaultProjectGodot(name), FileLifecycleStatus.CREATING)
         writeSandboxed(projectRoot, "icon.svg", ProjectManager.defaultIconSvg(), FileLifecycleStatus.CREATING)
@@ -91,21 +100,21 @@ class AgentToolRegistry(
         return AgentToolExecutionRecord(
             tool = "create_project",
             success = report.passed,
-            summary = "Initialized Godot 4 project '$name' (${report.checkedFiles} files verified)",
-            output = "project.godot created at ${projectRoot.absolutePath}; valid=${report.passed}",
+            summary = "Initialized Godot 4.8 project '$name' (${report.checkedFiles} files verified)",
+            output = "project.godot verified at ${projectRoot.absolutePath}; valid=${report.passed}",
             timestampEpochMs = System.currentTimeMillis()
         )
     }
 
-    private fun handleCreateFolder(projectRoot: File, args: Map<String, String>): AgentToolExecutionRecord {
+    private fun handleCreateDirectory(projectRoot: File, args: Map<String, String>): AgentToolExecutionRecord {
         val rel = requireArg(args, "path")
         val target = resolveSafeFile(projectRoot, rel)
         val ok = target.exists() || target.mkdirs()
         return AgentToolExecutionRecord(
-            tool = "create_folder",
+            tool = "create_directory",
             success = ok,
-            summary = "Created folder '$rel'",
-            output = target.relativeTo(projectRoot).path,
+            summary = "Created directory '$rel'",
+            output = target.relativeTo(projectRoot.canonicalFile).path,
             timestampEpochMs = System.currentTimeMillis()
         )
     }
@@ -113,13 +122,13 @@ class AgentToolRegistry(
     private fun handleCreateScene(projectRoot: File, args: Map<String, String>): AgentToolExecutionRecord {
         val rel = requireArg(args, "path").let { if (it.endsWith(".tscn", true)) it else "$it.tscn" }
         val content = requireArg(args, "content")
-        require(content.contains("[gd_scene")) { "Scene file '$rel' must contain a valid Godot 4 '[gd_scene ... format=3]' header." }
+        require(content.contains("[gd_scene")) { "Scene '$rel' must contain a valid Godot 4 '[gd_scene ... format=3]' header." }
         val saved = writeSandboxed(projectRoot, rel, content, FileLifecycleStatus.CREATING)
         return AgentToolExecutionRecord(
             tool = "create_scene",
             success = true,
-            summary = "Created Godot 4 scene '$rel' (${saved.length()} bytes)",
-            output = "Wrote $rel",
+            summary = "Created verified scene '$rel' (${saved.length()} bytes)",
+            output = "Verified on disk: $rel (${saved.length()} bytes)",
             timestampEpochMs = System.currentTimeMillis()
         )
     }
@@ -127,15 +136,29 @@ class AgentToolRegistry(
     private fun handleCreateScript(projectRoot: File, args: Map<String, String>): AgentToolExecutionRecord {
         val rel = requireArg(args, "path")
         require(rel.endsWith(".gd", true) || rel.endsWith(".cs", true) || rel.endsWith(".gdshader", true)) {
-            "Script path '$rel' must end with .gd, .cs, or .gdshader."
+            "Script '$rel' must end with .gd, .cs, or .gdshader."
         }
         val content = requireArg(args, "content")
         val saved = writeSandboxed(projectRoot, rel, content, FileLifecycleStatus.CREATING)
         return AgentToolExecutionRecord(
             tool = "create_script",
             success = true,
-            summary = "Created script '$rel' (${saved.length()} bytes)",
-            output = "Wrote $rel",
+            summary = "Created verified script '$rel' (${saved.length()} bytes)",
+            output = "Verified on disk: $rel (${saved.length()} bytes)",
+            timestampEpochMs = System.currentTimeMillis()
+        )
+    }
+
+    private fun handleCreateResource(projectRoot: File, args: Map<String, String>): AgentToolExecutionRecord {
+        val rel = requireArg(args, "path").let { if (it.endsWith(".tres", true)) it else "$it.tres" }
+        val content = requireArg(args, "content")
+        require(content.contains("[gd_resource")) { "Resource '$rel' must contain a valid Godot 4 '[gd_resource ... format=3]' header." }
+        val saved = writeSandboxed(projectRoot, rel, content, FileLifecycleStatus.CREATING)
+        return AgentToolExecutionRecord(
+            tool = "create_resource",
+            success = true,
+            summary = "Created Godot resource '$rel' (${saved.length()} bytes)",
+            output = "res://$rel",
             timestampEpochMs = System.currentTimeMillis()
         )
     }
@@ -149,26 +172,34 @@ class AgentToolRegistry(
             tool = "read_file",
             success = true,
             summary = "Read '$rel' (${content.length} chars)",
-            output = content.take(4000),
+            output = content.take(8000),
             timestampEpochMs = System.currentTimeMillis()
         )
     }
 
-    private fun handleWriteFile(projectRoot: File, args: Map<String, String>): AgentToolExecutionRecord {
+    private fun handleWriteFile(
+        projectRoot: File,
+        args: Map<String, String>,
+        toolName: String,
+        failIfExists: Boolean
+    ): AgentToolExecutionRecord {
         val rel = requireArg(args, "path")
         val content = requireArg(args, "content")
-        val exists = resolveSafeFile(projectRoot, rel).exists()
+        val existing = resolveSafeFile(projectRoot, rel).exists()
+        if (failIfExists && existing) {
+            error("File '$rel' already exists; use write_file or modify_file to update it.")
+        }
         val saved = writeSandboxed(
             projectRoot,
             rel,
             content,
-            if (exists) FileLifecycleStatus.MODIFYING else FileLifecycleStatus.CREATING
+            if (existing) FileLifecycleStatus.MODIFYING else FileLifecycleStatus.CREATING
         )
         return AgentToolExecutionRecord(
-            tool = "write_file",
+            tool = toolName,
             success = true,
-            summary = "${if (exists) "Updated" else "Created"} '$rel' (${saved.length()} bytes)",
-            output = "Wrote ${saved.relativeTo(projectRoot).path}",
+            summary = "${if (existing) "Updated" else "Created"} '$rel' (${saved.length()} bytes)",
+            output = "Verified on disk: ${saved.relativeTo(projectRoot.canonicalFile).path}",
             timestampEpochMs = System.currentTimeMillis()
         )
     }
@@ -188,6 +219,77 @@ class AgentToolRegistry(
             success = true,
             summary = "Modified '$rel' (${saved.length()} bytes)",
             output = "Applied surgical replacement to $rel",
+            timestampEpochMs = System.currentTimeMillis()
+        )
+    }
+
+    private fun handleDeleteFile(projectRoot: File, args: Map<String, String>): AgentToolExecutionRecord {
+        val rel = requireArg(args, "path")
+        require(rel != "project.godot") { "Protected manifest 'project.godot' cannot be deleted." }
+        val target = resolveSafeFile(projectRoot, rel)
+        require(target.exists() && target.isFile) { "Cannot delete missing file: $rel" }
+
+        // Dependency safety check: ensure no other Godot scene/script/manifest references res://<rel>
+        val resPath = "res://${rel.replace('\\', '/').trimStart('/')}"
+        val referencing = projectRoot.walkTopDown()
+            .onEnter { it.name != WorkspaceManager.HISTORY_DIR_NAME && it.name != ".godot" }
+            .filter { it.isFile && it.canonicalFile != target.canonicalFile }
+            .filter { it.extension.lowercase() in setOf("godot", "tscn", "tres", "gd", "cs", "cfg") }
+            .filter { it.readText(Charsets.UTF_8).contains(resPath) }
+            .map { it.relativeTo(projectRoot).path }
+            .toList()
+
+        require(referencing.isEmpty()) {
+            "Refused to delete '$rel': still referenced by ${referencing.joinToString(", ")}."
+        }
+
+        val deleted = target.delete()
+        require(deleted) { "Failed to delete file '$rel' from disk." }
+        return AgentToolExecutionRecord(
+            tool = "delete_file",
+            success = true,
+            summary = "Deleted unused file '$rel'",
+            output = "Removed $rel after confirming zero active res:// references",
+            timestampEpochMs = System.currentTimeMillis()
+        )
+    }
+
+    private fun handleRenameFile(projectRoot: File, args: Map<String, String>): AgentToolExecutionRecord {
+        val oldRel = requireArg(args, "old_path")
+        val newRel = requireArg(args, "new_path")
+        require(oldRel != "project.godot") { "Protected manifest 'project.godot' cannot be renamed." }
+        val src = resolveSafeFile(projectRoot, oldRel)
+        val dst = resolveSafeFile(projectRoot, newRel)
+        require(src.exists() && src.isFile) { "Source file does not exist: $oldRel" }
+        require(!dst.exists()) { "Destination already exists: $newRel" }
+        dst.parentFile?.mkdirs()
+        val ok = src.renameTo(dst)
+        require(ok && dst.exists()) { "Failed to rename '$oldRel' to '$newRel'." }
+        onFileStatus?.invoke(newRel, FileLifecycleStatus.COMPLETED, dst.length(), null)
+        return AgentToolExecutionRecord(
+            tool = "rename_file",
+            success = true,
+            summary = "Renamed '$oldRel' -> '$newRel'",
+            output = "Moved $oldRel to $newRel",
+            timestampEpochMs = System.currentTimeMillis()
+        )
+    }
+
+    private fun handleListFiles(projectRoot: File, args: Map<String, String>): AgentToolExecutionRecord {
+        val subPath = args["path"]?.trim().orEmpty()
+        val baseDir = if (subPath.isBlank()) projectRoot else resolveSafeFile(projectRoot, subPath)
+        require(baseDir.exists() && baseDir.isDirectory) { "Directory not found: $subPath" }
+        val all = baseDir.walkTopDown()
+            .onEnter { it.name != WorkspaceManager.HISTORY_DIR_NAME && it.name != ".godot" }
+            .filter { it.isFile }
+            .map { it.relativeTo(projectRoot).path.replace(File.separatorChar, '/') }
+            .sorted()
+            .toList()
+        return AgentToolExecutionRecord(
+            tool = "list_files",
+            success = true,
+            summary = "Listed ${all.size} file(s) (no fixed cap)",
+            output = all.joinToString("\n"),
             timestampEpochMs = System.currentTimeMillis()
         )
     }
@@ -245,10 +347,12 @@ class AgentToolRegistry(
             .toList()
         val hasManifest = File(projectRoot, "project.godot").isFile
         val verifiedAssets = assetManager.listVerifiedAssets(projectRoot)
+        val freeMb = projectRoot.usableSpace / (1024L * 1024L)
+        val storageNote = if (freeMb in 1..250) " WARNING: Low disk space ($freeMb MB free)." else ""
         return AgentToolExecutionRecord(
             tool = "inspect_project",
             success = hasManifest,
-            summary = "Inspected ${files.size} file(s), ${verifiedAssets.size} verified asset(s), project.godot=$hasManifest",
+            summary = "Inspected ${files.size} file(s), ${verifiedAssets.size} verified asset(s), project.godot=$hasManifest.$storageNote",
             output = files.joinToString("\n"),
             timestampEpochMs = System.currentTimeMillis()
         )
@@ -267,21 +371,39 @@ class AgentToolRegistry(
         )
     }
 
+    private fun handleDiagnoseError(projectRoot: File): AgentToolExecutionRecord {
+        val result = godotBridge.validateProjectDeep(projectRoot)
+        val errors = result.issues.filter { it.severity == "ERROR" }
+        val diagText = if (errors.isEmpty()) {
+            "Zero active errors detected in project files."
+        } else {
+            errors.joinToString("\n") { issue ->
+                "FILE=${issue.file} LINE=${issue.line} CAUSE=${issue.message}"
+            }
+        }
+        return AgentToolExecutionRecord(
+            tool = "diagnose_error",
+            success = true,
+            summary = "Diagnosed ${errors.size} error(s) and ${result.issues.count { it.severity == "WARNING" }} warning(s)",
+            output = diagText,
+            timestampEpochMs = System.currentTimeMillis()
+        )
+    }
+
     private fun handleRunGodot(projectId: String, projectRoot: File): AgentToolExecutionRecord {
         val res = godotBridge.launchProjectInGodotAndroid(projectId)
-        // If Android runtime isn't attached (e.g., JVM test), fall back honestly to deep validation without claiming Android launch
         val finalRes = if (res.mode == "STATIC_ENGINE_VERIFIER") godotBridge.validateProjectDeep(projectRoot) else res
         return AgentToolExecutionRecord(
             tool = "run_godot",
             success = finalRes.passed,
-            summary = if (finalRes.executedLocally) "Executed in Godot (${finalRes.mode})" else "Verified project (${finalRes.mode}; Godot runtime launch requires device package)",
+            summary = if (finalRes.executedLocally) "Executed in Godot (${finalRes.mode})" else "Validated for Godot 4.8 (${finalRes.mode})",
             output = finalRes.logs.joinToString("\n"),
             timestampEpochMs = System.currentTimeMillis()
         )
     }
 
     private fun handleReadEngineLogs(args: Map<String, String>): AgentToolExecutionRecord {
-        val limit = args["max_lines"]?.toIntOrNull()?.coerceIn(1, 200) ?: 40
+        val limit = args["max_lines"]?.toIntOrNull()?.coerceIn(1, 200) ?: 50
         val logs = godotBridge.readRecentLogs(limit)
         return AgentToolExecutionRecord(
             tool = "read_engine_logs",
@@ -292,17 +414,16 @@ class AgentToolRegistry(
         )
     }
 
-    private fun handleFixErrors(projectRoot: File, args: Map<String, String>): AgentToolExecutionRecord {
+    private fun handleFixErrors(projectRoot: File, args: Map<String, String>, toolName: String): AgentToolExecutionRecord {
         val fixed = mutableListOf<String>()
         val before = godotBridge.validateProjectDeep(projectRoot)
 
-        // 1. Auto-fix Godot 3 legacy syntax in GDScript files into valid Godot 4 syntax
         projectRoot.walkTopDown()
             .onEnter { it.name != WorkspaceManager.HISTORY_DIR_NAME && it.name != ".godot" }
             .filter { it.isFile && it.extension.equals("gd", ignoreCase = true) }
             .forEach { script ->
                 val original = script.readText(Charsets.UTF_8)
-                var updated = original
+                val updated = original
                     .replace(Regex("""(?m)^(\s*)export\s+var\b"""), "$1@export var")
                     .replace(Regex("""(?m)^(\s*)onready\s+var\b"""), "$1@onready var")
                     .replace("extends KinematicBody3D", "extends CharacterBody3D")
@@ -314,7 +435,6 @@ class AgentToolRegistry(
                 }
             }
 
-        // 2. Ensure project.godot exists if missing
         val name = args["project_name"]?.ifBlank { null } ?: projectRoot.name
         if (!File(projectRoot, "project.godot").isFile) {
             writeSandboxed(projectRoot, "project.godot", ProjectManager.defaultProjectGodot(name), FileLifecycleStatus.CREATING)
@@ -323,9 +443,9 @@ class AgentToolRegistry(
 
         val after = godotBridge.validateProjectDeep(projectRoot)
         return AgentToolExecutionRecord(
-            tool = "fix_errors",
+            tool = toolName,
             success = after.passed,
-            summary = "Auto-fix processed ${before.issues.count { it.severity == "ERROR" }} error(s); fixed ${fixed.size} file(s); passed=${after.passed}",
+            summary = "Fixed ${fixed.size} file(s) from ${before.issues.count { it.severity == "ERROR" }} error(s); passed=${after.passed}",
             output = if (after.passed) "All detected Godot 4 errors resolved." else after.issues.joinToString("\n") { "${it.file}:${it.line} ${it.message}" },
             timestampEpochMs = System.currentTimeMillis()
         )
@@ -366,12 +486,7 @@ class AgentToolRegistry(
         val presets = File(projectRoot, "export_presets.cfg")
         val hasArm64 = presets.exists() && presets.readText(Charsets.UTF_8).contains("architectures/arm64-v8a=true")
         val ready = validation.passed && presets.exists() && hasArm64
-        val msg = buildString {
-            append("Validation passed=${validation.passed}; ")
-            append("export_presets.cfg=${presets.exists()}; ")
-            append("arm64-v8a=$hasArm64. ")
-            append("Android APK compilation requires Godot Export Templates + Android SDK/JDK (via Godot Android Editor or GitHub Actions CI).")
-        }
+        val msg = "Validation passed=${validation.passed}; export_presets.cfg=${presets.exists()}; arm64-v8a=$hasArm64. APK assembly runs via Godot Export Templates or GitHub Actions CI."
         return AgentToolExecutionRecord(
             tool = "export_game",
             success = ready,
@@ -381,10 +496,6 @@ class AgentToolRegistry(
         )
     }
 
-    /**
-     * Parses structured JSON tool calls `[{"tool":"...","arguments":{...}}]`
-     * as well as standard file-batch JSON `[{"path":"...","content":"..."}]` into AgentToolCalls.
-     */
     fun parseToolCalls(rawModelOutput: String): List<AgentToolCall> {
         val start = rawModelOutput.indexOf('[')
         val end = rawModelOutput.lastIndexOf(']')
@@ -413,6 +524,7 @@ class AgentToolRegistry(
                 if (!path.isNullOrBlank() && content != null) {
                     val inferredTool = when {
                         path.endsWith(".tscn", true) -> "create_scene"
+                        path.endsWith(".tres", true) -> "create_resource"
                         path.endsWith(".gd", true) || path.endsWith(".cs", true) || path.endsWith(".gdshader", true) -> "create_script"
                         else -> "write_file"
                     }
@@ -424,6 +536,7 @@ class AgentToolRegistry(
     }
 
     private fun writeSandboxed(projectRoot: File, rawPath: String, content: String, initialStatus: FileLifecycleStatus): File {
+        require(content.isNotBlank()) { "Refused to write empty file '$rawPath'." }
         val target = resolveSafeFile(projectRoot, rawPath)
         val rel = target.relativeTo(projectRoot.canonicalFile).path.replace(File.separatorChar, '/')
         onFileStatus?.invoke(rel, initialStatus, 0L, null)
@@ -431,6 +544,10 @@ class AgentToolRegistry(
         return try {
             target.parentFile?.mkdirs()
             target.writeText(content, Charsets.UTF_8)
+            // Verify real existence and non-empty bytes on disk BEFORE reporting COMPLETED!
+            require(target.exists() && target.isFile && target.length() > 0L) {
+                "Post-write disk verification failed for '$rel'."
+            }
             onFileStatus?.invoke(rel, FileLifecycleStatus.COMPLETED, target.length(), null)
             target
         } catch (ex: Exception) {
@@ -461,18 +578,26 @@ class AgentToolRegistry(
     companion object {
         val ALLOWED_TOOLS: Set<String> = setOf(
             "create_project",
+            "create_directory",
             "create_folder",
-            "create_scene",
-            "create_script",
+            "create_file",
             "read_file",
             "write_file",
             "modify_file",
-            "create_material",
-            "import_asset",
+            "delete_file",
+            "rename_file",
+            "list_files",
             "inspect_project",
+            "create_scene",
+            "create_script",
+            "create_material",
+            "create_resource",
+            "import_asset",
             "validate_project",
             "run_godot",
             "read_engine_logs",
+            "diagnose_error",
+            "fix_error",
             "fix_errors",
             "run_tests",
             "export_game"

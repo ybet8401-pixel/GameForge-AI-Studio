@@ -9,10 +9,11 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.gameforge.studio.data.AgentStage
 import com.gameforge.studio.data.StudioTab
+import com.gameforge.studio.data.TaskExecutionState
 import com.gameforge.studio.ui.components.*
 import com.gameforge.studio.ui.state.StudioViewModel
 import com.gameforge.studio.ui.theme.AgentViolet
@@ -28,9 +29,11 @@ fun AIStudioScreen(
 ) {
     val ui by viewModel.uiState.collectAsState()
     val modelState by viewModel.modelState.collectAsState()
+    val groq by viewModel.groqConfig.collectAsState()
     val agentMonitor by viewModel.agentMonitor.collectAsState()
 
-    var editMode by remember { mutableStateOf(false) } // false = Full 7-stage Generate, true = Incremental Prompt Edit
+    // false = Create Brand-New Isolated Game Workspace, true = Modify Current Project In-Place
+    var modifyCurrentProject by remember { mutableStateOf(false) }
     var promptText by remember {
         mutableStateOf(
             "أنشئ لعبة سيارات ثلاثية الأبعاد واقعية بعالم مفتوح، مع سيارات بتفاصيل داخلية وخارجية، ونظام قيادة واقعي، وفيزياء تعليق، ومدن وطرق وإضاءة ديناميكية."
@@ -41,6 +44,7 @@ fun AIStudioScreen(
     }
 
     val activeProject = ui.activeProject
+    val hybridActive = groq.enabled && groq.connectionVerified && groq.selectedModelId.isNotBlank()
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().imePadding(),
@@ -52,7 +56,7 @@ fun AIStudioScreen(
         ),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Active Workspace Header
+        // Active Workspace & Hybrid AI Engine Header
         item {
             StudioSurfaceCard(padding = layout.cardPadding) {
                 Row(
@@ -68,31 +72,50 @@ fun AIStudioScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "${activeProject?.fileCount ?: 0} files · Godot ${activeProject?.engineVersion ?: "4.3-stable"}",
+                            text = "${activeProject?.fileCount ?: 0} files · Godot ${activeProject?.engineVersion ?: "4.8-stable"} · ${if (hybridActive) "Hybrid Groq + Local" else "Local Qwen2.5-Coder"}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                     StatusIndicatorLabel(
-                        label = if (modelState.isReady) "AI Ready" else "Model Setup Needed",
+                        label = if (modelState.isReady) "AI Ready" else modelState.lifecycleState.label,
                         tone = if (modelState.isReady) SemanticTone.SUCCESS else SemanticTone.WARNING
+                    )
+                }
+
+                if (hybridActive) {
+                    Spacer(Modifier.height(8.dp))
+                    StatusIndicatorLabel(
+                        label = "Groq Cloud Planning Active (${groq.selectedModelId})",
+                        tone = SemanticTone.INFO
                     )
                 }
 
                 if (!modelState.isReady) {
                     Spacer(Modifier.height(10.dp))
                     Text(
-                        text = "Download and verify the local Qwen2.5-Coder GGUF model in Engines before running real on-device AI generation.",
+                        text = "Download & verify the local Qwen2.5-Coder GGUF model in Engines once — it stays saved across restarts for offline on-device file & code generation.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Spacer(Modifier.height(8.dp))
-                    SecondaryActionButton(
-                        text = "Open Model & Engine Setup",
-                        icon = Icons.Rounded.Download,
-                        onClick = { onNavigateTab(StudioTab.ENGINES) },
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        SecondaryActionButton(
+                            text = "Local Model",
+                            icon = Icons.Rounded.Download,
+                            onClick = { onNavigateTab(StudioTab.ENGINES) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        SecondaryActionButton(
+                            text = "Groq Cloud",
+                            icon = Icons.Rounded.Cloud,
+                            onClick = { onNavigateTab(StudioTab.SETTINGS) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
             }
         }
@@ -128,7 +151,7 @@ fun AIStudioScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 SecondaryActionButton(
-                    text = "Preview",
+                    text = "Play 4.8",
                     icon = Icons.Rounded.PlayArrow,
                     onClick = { onOpenRoute("game_preview") },
                     modifier = Modifier.weight(1f)
@@ -148,7 +171,7 @@ fun AIStudioScreen(
             }
         }
 
-        // Mode Switcher: Full 7-Stage Game Generation vs Incremental Prompt Editing
+        // Mode Switcher: New Isolated Game Workspace vs Continue / Modify Current Project
         item {
             StudioSurfaceCard(padding = layout.cardPadding) {
                 Row(
@@ -156,29 +179,40 @@ fun AIStudioScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     FilterChip(
-                        selected = !editMode,
-                        onClick = { editMode = false },
-                        label = { Text("Generate Game (7 Stages)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        selected = !modifyCurrentProject,
+                        onClick = { modifyCurrentProject = false },
+                        label = { Text("New Isolated Game", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         leadingIcon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp)) },
                         modifier = Modifier.weight(1f)
                     )
                     FilterChip(
-                        selected = editMode,
-                        onClick = { editMode = true },
-                        label = { Text("Prompt Edit (Incremental)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        selected = modifyCurrentProject,
+                        onClick = { modifyCurrentProject = true },
+                        label = { Text("Modify Current Project", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(16.dp)) },
                         modifier = Modifier.weight(1f)
                     )
                 }
 
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = if (modifyCurrentProject) {
+                        "Edits ONLY '${activeProject?.name ?: "current project"}' in-place, preserving existing scenes, scripts & conversation history."
+                    } else {
+                        "Creates a brand-new isolated workspace inside GAMEFORGE_PROJECTS/ so previous games are never overwritten."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Spacer(Modifier.height(10.dp))
                 OutlinedTextField(
-                    value = if (editMode) editPromptText else promptText,
-                    onValueChange = { if (editMode) editPromptText = it else promptText = it },
+                    value = if (modifyCurrentProject) editPromptText else promptText,
+                    onValueChange = { if (modifyCurrentProject) editPromptText = it else promptText = it },
                     label = {
                         Text(
-                            if (editMode) "Describe incremental changes (preserves existing project)"
-                            else "Describe the 3D/2D Godot game to build"
+                            if (modifyCurrentProject) "Describe changes to apply to ${activeProject?.name ?: "current project"}"
+                            else "Describe the 3D/2D Godot 4.8 game to build"
                         )
                     },
                     minLines = 4,
@@ -186,9 +220,8 @@ fun AIStudioScreen(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                Spacer(Modifier.height(10.dp))
-                // Blueprint Preset Triggers (functional prompt templates)
-                if (!editMode) {
+                if (!modifyCurrentProject) {
+                    Spacer(Modifier.height(10.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -202,25 +235,26 @@ fun AIStudioScreen(
                         )
                         AssistChip(
                             onClick = {
-                                promptText = "Create a 3D third-person tactical action adventure in Godot 4 with skeletal character controller, dynamic lighting, reflection probes, enemy AI patrol, inventory HUD, and save/load system."
+                                promptText = "Create a 3D third-person tactical action adventure in Godot 4.8 with skeletal character controller, dynamic lighting, reflection probes, enemy AI patrol, inventory HUD, and save/load system."
                             },
                             label = { Text("3D Action RPG", maxLines = 1) },
                             leadingIcon = { Icon(Icons.Rounded.SportsEsports, contentDescription = null, modifier = Modifier.size(16.dp)) }
                         )
                     }
-                    Spacer(Modifier.height(12.dp))
                 }
 
+                Spacer(Modifier.height(12.dp))
                 PrimaryActionButton(
-                    text = if (editMode) "APPLY INCREMENTAL AI EDIT" else "GENERATE GAME IN GODOT 4",
-                    icon = if (editMode) Icons.Rounded.Tune else Icons.Rounded.RocketLaunch,
-                    enabled = activeProject != null && !agentMonitor.running && (if (editMode) editPromptText.isNotBlank() else promptText.isNotBlank()),
-                    containerColor = if (editMode) StudioBlue else MaterialTheme.colorScheme.primary,
+                    text = if (modifyCurrentProject) "APPLY INCREMENTAL AI EDIT" else "CREATE NEW GAME WORKSPACE & BUILD",
+                    icon = if (modifyCurrentProject) Icons.Rounded.Tune else Icons.Rounded.RocketLaunch,
+                    enabled = !agentMonitor.running &&
+                        (if (modifyCurrentProject) activeProject != null && editPromptText.isNotBlank() else promptText.isNotBlank()),
+                    containerColor = if (modifyCurrentProject) StudioBlue else MaterialTheme.colorScheme.primary,
                     onClick = {
-                        if (editMode) {
+                        if (modifyCurrentProject) {
                             viewModel.runAiIncrementalEdit(editPromptText)
                         } else {
-                            viewModel.runAiGameGeneration(promptText)
+                            viewModel.runAiNewGameInFreshWorkspace(promptText)
                         }
                         onOpenRoute("live_monitor")
                     },
@@ -229,17 +263,61 @@ fun AIStudioScreen(
             }
         }
 
-        // 7-Stage Pipeline Blueprint
+        // Per-Project Persisted Conversation History (Google AI Studio Style)
+        if (ui.conversationMessages.isNotEmpty()) {
+            item {
+                SectionHeader(
+                    title = "Project Conversation History",
+                    subtitle = "Saved in conversation_history.json for ${activeProject?.name ?: "project"}"
+                )
+            }
+            items(ui.conversationMessages.takeLast(8), key = { it.id }) { msg ->
+                StudioSurfaceCard(padding = 12.dp) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (msg.role == "user") "Developer" else "GAMEFORGE Agent",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (msg.role == "user") MaterialTheme.colorScheme.primary else AgentViolet
+                        )
+                        Text(
+                            text = msg.provider,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = msg.content,
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        // 11-Phase Autonomous Pipeline Status (Truthful TaskExecutionState)
         item {
             SectionHeader(
-                title = "7-Stage Development Pipeline",
-                subtitle = "Real file writes, validation, and version snapshots"
+                title = "11-Phase Autonomous Pipeline",
+                subtitle = "Real per-phase execution status · 22 sandboxed tools · No file count cap"
             )
         }
 
-        items(AgentStage.entries) { stage ->
-            val reached = agentMonitor.completedTasks >= stage.index
-            val active = agentMonitor.running && agentMonitor.activeStage == stage
+        items(agentMonitor.phaseStatuses, key = { it.phase.name }) { phaseRec ->
+            val stateColor = when (phaseRec.state) {
+                TaskExecutionState.RUNNING -> AgentViolet
+                TaskExecutionState.COMPLETED -> MaterialTheme.colorScheme.secondary
+                TaskExecutionState.FAILED -> MaterialTheme.colorScheme.error
+                TaskExecutionState.BLOCKED -> MaterialTheme.colorScheme.error
+                TaskExecutionState.SKIPPED -> MaterialTheme.colorScheme.onSurfaceVariant
+                TaskExecutionState.QUEUED -> MaterialTheme.colorScheme.onSurfaceVariant
+            }
             StudioSurfaceCard(padding = 12.dp) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -252,29 +330,34 @@ fun AIStudioScreen(
                         modifier = Modifier.weight(1f)
                     ) {
                         Text(
-                            text = "0${stage.index}",
+                            text = phaseRec.phase.index.toString().padStart(2, '0'),
                             style = MaterialTheme.typography.titleSmall,
-                            color = if (active) AgentViolet else MaterialTheme.colorScheme.primary
+                            fontFamily = FontFamily.Monospace,
+                            color = if (phaseRec.state == TaskExecutionState.RUNNING) AgentViolet else MaterialTheme.colorScheme.primary
                         )
-                        Text(
-                            text = stage.label,
-                            style = MaterialTheme.typography.bodyMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = phaseRec.phase.label,
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (phaseRec.detail.isNotBlank()) {
+                                Text(
+                                    text = phaseRec.detail,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
                     }
                     Text(
-                        text = when {
-                            active -> "Active"
-                            reached -> "Done"
-                            else -> "Queued"
-                        },
+                        text = phaseRec.state.label,
                         style = MaterialTheme.typography.labelMedium,
-                        color = when {
-                            active -> AgentViolet
-                            reached -> MaterialTheme.colorScheme.secondary
-                            else -> MaterialTheme.colorScheme.onSurfaceVariant
-                        }
+                        fontFamily = FontFamily.Monospace,
+                        color = stateColor
                     )
                 }
             }

@@ -32,8 +32,9 @@ fun DashboardScreen(
     val godotStatus by viewModel.godotStatus.collectAsState()
     val agentMonitor by viewModel.agentMonitor.collectAsState()
 
+    val groq by viewModel.groqConfig.collectAsState()
     val jniReady = remember { LlamaNativeBridge.isLibraryAvailable() }
-    val devEnvReady = modelState.isReady && godotStatus.isEngineReady && jniReady
+    val devEnvReady = modelState.isReady && jniReady
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -67,7 +68,7 @@ fun DashboardScreen(
                 }
                 Spacer(Modifier.height(14.dp))
                 Text(
-                    text = "Build, inspect, preview, and export real Godot 4 games powered by on-device llama.cpp inference.",
+                    text = "Build, inspect, preview in-app with Godot 4.8.0, and export real games powered by persistent on-device llama.cpp + optional Groq hybrid AI.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -113,13 +114,14 @@ fun DashboardScreen(
             val metrics = listOf(
                 Triple(
                     "Game Engine",
-                    if (godotStatus.isEngineReady) "Godot Ready" else "Setup Needed",
-                    if (godotStatus.isEngineReady) "Godot ${godotStatus.installedPackageVersion}" else godotStatus.downloadStatus
+                    "Godot 4.8.0",
+                    if (godotStatus.editorPackageInstalled) "Embedded + External (${godotStatus.installedPackageVersion})" else "Embedded In-App Runtime Ready"
                 ) to Pair(Icons.Rounded.SportsEsports, StudioBlue),
                 Triple(
-                    "AI Model",
-                    if (modelState.isReady) "Verified" else if (modelState.progress > 0f) "${(modelState.progress * 100).toInt()}%" else "Not Installed",
-                    if (modelState.isReady) "llama.cpp ${modelState.inferenceLatencyMs} ms" else modelState.status
+                    "AI Engine",
+                    if (modelState.isReady && groq.enabled && groq.connectionVerified) "Hybrid Ready"
+                    else modelState.lifecycleState.label,
+                    if (modelState.isReady) "Local ${modelState.inferenceLatencyMs} ms${if (groq.enabled && groq.connectionVerified) " + Groq" else ""}" else modelState.status
                 ) to Pair(Icons.Rounded.Memory, AgentViolet),
                 Triple(
                     "Workspace Storage",

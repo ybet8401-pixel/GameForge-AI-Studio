@@ -14,6 +14,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.gameforge.studio.data.TaskExecutionState
 import com.gameforge.studio.ui.components.*
 import com.gameforge.studio.ui.state.StudioViewModel
 import com.gameforge.studio.ui.theme.AgentViolet
@@ -28,7 +29,6 @@ fun LiveMonitorScreen(
 ) {
     val monitor by viewModel.agentMonitor.collectAsState()
     val modelState by viewModel.modelState.collectAsState()
-    val godotStatus by viewModel.godotStatus.collectAsState()
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -40,6 +40,7 @@ fun LiveMonitorScreen(
         ),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // Real-time Pipeline Summary Card
         item {
             StudioSurfaceCard(padding = layout.cardPadding) {
                 Row(
@@ -49,7 +50,7 @@ fun LiveMonitorScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Phase ${monitor.activePhase.index}/11 · ${monitor.activePhase.label}",
+                            text = "Phase ${monitor.activePhase.index}/${monitor.totalTasks} · ${monitor.activePhase.label}",
                             style = MaterialTheme.typography.titleMedium
                         )
                         Text(
@@ -76,20 +77,28 @@ fun LiveMonitorScreen(
                 Spacer(Modifier.height(10.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     StatusIndicatorLabel(
-                        label = if (modelState.isReady) "AI Model Ready" else "AI: ${modelState.status}",
+                        label = if (modelState.isReady) "Local AI Ready" else "AI: ${modelState.lifecycleState.label}",
                         tone = if (modelState.isReady) SemanticTone.SUCCESS else SemanticTone.WARNING
                     )
                     StatusIndicatorLabel(
-                        label = if (godotStatus.isEngineReady) "Godot ${godotStatus.installedPackageVersion}" else "Godot: ${godotStatus.downloadStatus}",
-                        tone = if (godotStatus.isEngineReady) SemanticTone.SUCCESS else SemanticTone.INFO
+                        label = "Godot 4.8.0 Embedded",
+                        tone = SemanticTone.SUCCESS
                     )
                 }
 
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "Active AI Engine: ${monitor.activeProviderNote}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
                 monitor.currentFile?.let { file ->
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(6.dp))
                     Text(
                         text = "Active file: $file",
                         style = MaterialTheme.typography.bodySmall,
@@ -124,12 +133,55 @@ fun LiveMonitorScreen(
                             modifier = Modifier.weight(1f)
                         )
                         SecondaryActionButton(
-                            text = "Open Preview",
+                            text = "Play 4.8",
                             icon = Icons.Rounded.PlayArrow,
                             onClick = onOpenPreview,
                             modifier = Modifier.weight(1f)
                         )
                     }
+                }
+            }
+        }
+
+        // Honest Per-Phase Status Matrix (QUEUED / RUNNING / COMPLETED / FAILED / SKIPPED / BLOCKED)
+        item {
+            SectionHeader(
+                title = "Phase Execution Matrix",
+                subtitle = "Synced live with real tool execution — zero simulated progress"
+            )
+        }
+        items(monitor.phaseStatuses, key = { it.phase.name }) { rec ->
+            val tone = when (rec.state) {
+                TaskExecutionState.COMPLETED -> SemanticTone.SUCCESS
+                TaskExecutionState.RUNNING -> SemanticTone.INFO
+                TaskExecutionState.FAILED, TaskExecutionState.BLOCKED -> SemanticTone.ERROR
+                TaskExecutionState.QUEUED, TaskExecutionState.SKIPPED -> SemanticTone.WARNING
+            }
+            StudioSurfaceCard(padding = 10.dp) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "${rec.phase.index.toString().padStart(2, '0')} · ${rec.phase.label}",
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (rec.detail.isNotBlank()) {
+                            Text(
+                                text = rec.detail,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    StatusIndicatorLabel(label = rec.state.label, tone = tone)
                 }
             }
         }
@@ -162,7 +214,7 @@ fun LiveMonitorScreen(
             item {
                 StudioSurfaceCard(padding = 14.dp) {
                     StatusIndicatorLabel(
-                        label = "Godot Engine Diagnostics (${monitor.engineIssues.size})",
+                        label = "Godot 4.8 Diagnostics (${monitor.engineIssues.size})",
                         tone = if (monitor.engineIssues.any { it.severity == "ERROR" }) SemanticTone.ERROR else SemanticTone.WARNING
                     )
                     monitor.engineIssues.take(8).forEach { issue ->
@@ -182,7 +234,7 @@ fun LiveMonitorScreen(
             item {
                 SectionHeader(title = "Autonomous Agent Tool Calls", subtitle = "${monitor.toolHistory.size} sandboxed tool execution(s)")
             }
-            items(monitor.toolHistory.takeLast(12).reversed()) { rec ->
+            items(monitor.toolHistory.takeLast(15).reversed()) { rec ->
                 StudioSurfaceCard(padding = 10.dp) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -210,10 +262,24 @@ fun LiveMonitorScreen(
             }
         }
 
-        if (monitor.files.isNotEmpty()) {
+        // ONLY files actively created/modified/verified during THIS run
+        item {
+            SectionHeader(
+                title = "Files Touched in Current Run",
+                subtitle = if (monitor.files.isEmpty()) "No files written yet in this run" else "${monitor.files.size} file(s) actively written/verified"
+            )
+        }
+        if (monitor.files.isEmpty()) {
             item {
-                SectionHeader(title = "Tracked Project Files", subtitle = "${monitor.files.size} file(s)")
+                StudioSurfaceCard(padding = 12.dp) {
+                    Text(
+                        text = "Pre-existing workspace files are kept in Project Explorer and are never marked COMPLETED here until a real tool writes or verifies them.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
+        } else {
             items(monitor.files, key = { it.relativePath }) { file ->
                 StudioSurfaceCard(padding = 10.dp) {
                     Row(
