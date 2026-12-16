@@ -248,12 +248,107 @@ class AutonomousGameAgentAcceptanceTest {
 
         val diagRes = registry.executeTool("legacy_fix_game", AgentToolCall("diagnose_error"))
         assertFalse("diagnose_error must report Godot 3 legacy issues", diagRes.success)
+        assertTrue("diagnose_error output must cite offending file and line", diagRes.output.contains("FILE=scripts/bad.gd"))
 
         val fixRes = registry.executeTool("legacy_fix_game", AgentToolCall("fix_error"))
         assertTrue("fix_error must repair legacy syntax into Godot 4", fixRes.success)
 
+        val diagAfterFix = registry.executeTool("legacy_fix_game", AgentToolCall("diagnose_error"))
+        assertTrue("diagnose_error must return success=true once all errors are fixed", diagAfterFix.success)
+
         val afterVal = registry.executeTool("legacy_fix_game", AgentToolCall("validate_project"))
         assertTrue("Validation must pass after fix_error", afterVal.success)
+    }
+
+    @Test
+    fun fixErrorMigratesGodot3MoveAndSlideAndKinematicBodiesWithoutCorruptingCommentsOrStrings() {
+        val projectRoot = File(tempFolder.root, "godot4_migration_game").apply { mkdirs() }
+        val bridge = GodotExecutionBridge()
+        val registry = AgentToolRegistry(projectRootProvider = { projectRoot }, godotBridge = bridge)
+
+        assertTrue(registry.executeTool("godot4_migration_game", AgentToolCall("create_project", mapOf("name" to "MigrationGame"))).success)
+
+        val legacyController = """
+            # Legacy note: export var old_speed and extends Spatial KinematicBody3D move_and_slide(v)
+            extends KinematicBody3D
+            export var speed: float = 8.0
+            onready var mesh_node = ${'$'}MeshInstance3D
+            var doc_label: String = "Migrated from extends Spatial KinematicBody3D move_and_slide(vel) :)"
+
+            func _physics_process(delta: float) -> void:
+                var move_vec := Vector3(speed, 0.0, 0.0)
+                velocity = move_and_slide(move_vec, Vector3.UP) # keep comment
+        """.trimIndent() + "\n"
+
+        val legacy2d = """
+            extends KinematicBody2D
+            func _physics_process(_delta: float) -> void:
+                move_and_slide(velocity)
+        """.trimIndent() + "\n"
+
+        assertTrue(registry.executeTool("godot4_migration_game", AgentToolCall("create_script", mapOf("path" to "scripts/player_3d.gd", "content" to legacyController))).success)
+        assertTrue(registry.executeTool("godot4_migration_game", AgentToolCall("create_script", mapOf("path" to "scripts/enemy_2d.gd", "content" to legacy2d))).success)
+
+        val diagBefore = registry.executeTool("godot4_migration_game", AgentToolCall("diagnose_error"))
+        assertFalse("diagnose_error must flag Godot 3 classes and move_and_slide args", diagBefore.success)
+        assertTrue(diagBefore.output.contains("FILE=scripts/player_3d.gd"))
+        assertTrue(diagBefore.output.contains("FILE=scripts/enemy_2d.gd"))
+
+        val fixRes = registry.executeTool("godot4_migration_game", AgentToolCall("fix_error"))
+        assertTrue("fix_error must migrate all Godot 3 constructs cleanly: ${fixRes.output}", fixRes.success)
+
+        val repaired3d = File(projectRoot, "scripts/player_3d.gd").readText()
+        assertTrue("Comment must remain verbatim", repaired3d.contains("# Legacy note: export var old_speed and extends Spatial KinematicBody3D move_and_slide(v)"))
+        assertTrue("String literal must remain verbatim", repaired3d.contains("\"Migrated from extends Spatial KinematicBody3D move_and_slide(vel) :)\""))
+        assertTrue(repaired3d.contains("extends CharacterBody3D"))
+        assertTrue(repaired3d.contains("@export var speed: float = 8.0"))
+        assertTrue(repaired3d.contains("@onready var mesh_node"))
+        assertTrue(repaired3d.contains("velocity = move_vec"))
+        assertTrue(repaired3d.contains("move_and_slide() # keep comment"))
+
+        val repaired2d = File(projectRoot, "scripts/enemy_2d.gd").readText()
+        assertTrue(repaired2d.contains("extends CharacterBody2D"))
+        assertTrue(repaired2d.contains("move_and_slide()"))
+
+        val diagAfter = registry.executeTool("godot4_migration_game", AgentToolCall("diagnose_error"))
+        assertTrue("diagnose_error must succeed with zero errors after repair: ${diagAfter.output}", diagAfter.success)
+
+        val valAfter = registry.executeTool("godot4_migration_game", AgentToolCall("validate_project"))
+        assertTrue("validate_project must pass after repair: ${valAfter.output}", valAfter.success)
+    }
+
+    @Test
+    fun groqModelListParserHandlesMalformedJsonAndEmptyDataGracefully() {
+        assertTrue(GroqApiClient.parseGroqModelsResponse("").isEmpty())
+        assertTrue(GroqApiClient.parseGroqModelsResponse("{not valid json").isEmpty())
+        assertTrue(GroqApiClient.parseGroqModelsResponse("""{"object":"list","data":[]}""").isEmpty())
+        assertTrue(
+            GroqApiClient.parseGroqModelsResponse(
+                """{"object":"list","data":[{"id":"playai-tts"},{"id":"llama-guard-3-8b"}]}"""
+            ).isEmpty()
+        )
+    }
+
+    @Test
+    fun projectCreationIsolatesMultipleWorkspacesWithGodot48Manifests() {
+        val rootA = File(tempFolder.root, "project_alpha").apply { mkdirs() }
+        val rootB = File(tempFolder.root, "project_beta").apply { mkdirs() }
+        val registry = AgentToolRegistry(
+            projectRootProvider = { id -> if (id == "alpha") rootA else rootB }
+        )
+
+        assertTrue(registry.executeTool("alpha", AgentToolCall("create_project", mapOf("name" to "AlphaRacer"))).success)
+        assertTrue(registry.executeTool("beta", AgentToolCall("create_project", mapOf("name" to "BetaQuest"))).success)
+
+        assertTrue(File(rootA, "project.godot").readText().contains("""config/name="AlphaRacer""""))
+        assertTrue(File(rootA, "project.godot").readText().contains("4.8"))
+        assertTrue(File(rootB, "project.godot").readText().contains("""config/name="BetaQuest""""))
+        assertTrue(File(rootA, "export_presets.cfg").readText().contains("architectures/arm64-v8a=true"))
+        assertTrue(File(rootB, "export_presets.cfg").readText().contains("architectures/arm64-v8a=true"))
+
+        assertTrue(registry.executeTool("alpha", AgentToolCall("create_script", mapOf("path" to "scripts/only_alpha.gd", "content" to "extends Node\n"))).success)
+        assertTrue(File(rootA, "scripts/only_alpha.gd").exists())
+        assertFalse("Project beta must stay isolated from project alpha files", File(rootB, "scripts/only_alpha.gd").exists())
     }
 
     @Test

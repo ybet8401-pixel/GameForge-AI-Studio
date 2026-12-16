@@ -125,25 +125,40 @@ jobs:
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
           if [ ! -s "$APK_PATH" ]; then
-            echo "Build error: APK output missing or empty at $APK_PATH"
+            echo "[FAIL] APK output missing or empty at $APK_PATH"
             exit 1
           fi
           ls -lh "$APK_PATH"
-          stat -c 'APK_SIZE_BYTES=%s' "$APK_PATH"
+          APK_BYTES="$(stat -c '%s' "$APK_PATH")"
+          echo "[PASS] APK exists and is non-empty: APK_SIZE_BYTES=${APK_BYTES}"
+
           "${SDK_DIR}/build-tools/35.0.0/apksigner" verify --verbose "$APK_PATH"
+          echo "[PASS] apksigner signature verification passed"
+
           BADGING="$("${SDK_DIR}/build-tools/35.0.0/aapt2" dump badging "$APK_PATH")"
           printf '%s\n' "$BADGING" | grep -E '^(package|sdkVersion|targetSdkVersion|native-code):' || true
+          if ! printf '%s\n' "$BADGING" | grep -Fq "package: name='com.gameforge.studio.debug'"; then
+            echo "[FAIL] Unexpected applicationId in APK badging (expected com.gameforge.studio.debug)"
+            exit 1
+          fi
+          echo "[PASS] applicationId='com.gameforge.studio.debug' verified"
+          if ! printf '%s\n' "$BADGING" | grep -Fq "versionName='1.0.0'"; then
+            echo "[FAIL] Unexpected versionName in APK badging (expected 1.0.0)"
+            exit 1
+          fi
+          echo "[PASS] versionName='1.0.0' verified"
+
           APK_LIST="$(mktemp)"
           trap 'rm -f "$APK_LIST"' EXIT
           unzip -l "$APK_PATH" > "$APK_LIST"
-          if ! grep -Fq 'AndroidManifest.xml' "$APK_LIST"; then
-            echo "Build error: AndroidManifest.xml missing from APK"
-            exit 1
-          fi
-          if ! grep -Fq 'classes.dex' "$APK_LIST"; then
-            echo "Build error: classes.dex missing from APK"
-            exit 1
-          fi
+          for ENTRY in AndroidManifest.xml classes.dex resources.arsc; do
+            if ! grep -Fq "$ENTRY" "$APK_LIST"; then
+              echo "[FAIL] Required APK entry missing: $ENTRY"
+              exit 1
+            fi
+            echo "[PASS] Required APK entry present: $ENTRY"
+          done
+
           grep 'lib/' "$APK_LIST" || true
           for LIB in \
             lib/arm64-v8a/libgodot_android.so \
@@ -154,15 +169,19 @@ jobs:
             lib/arm64-v8a/libggml-cpu.so \
             lib/arm64-v8a/libc++_shared.so; do
             if ! grep -Fq "$LIB" "$APK_LIST"; then
-              echo "Build error: required native library missing from APK: $LIB"
+              echo "[FAIL] Required native library missing from APK: $LIB"
               exit 1
             fi
+            echo "[PASS] Native library present: $LIB"
           done
           if grep -Fq 'lib/armeabi-v7a/' "$APK_LIST"; then
-            echo "Build error: unexpected armeabi-v7a native library found inside APK"
+            echo "[FAIL] Unexpected armeabi-v7a native library found inside APK"
             exit 1
           fi
+          echo "[PASS] Zero armeabi-v7a native libraries present"
+
           sha256sum "$APK_PATH" > app/build/outputs/apk/debug/app-debug.apk.sha256
+          cat app/build/outputs/apk/debug/app-debug.apk.sha256
           echo "Verified real APK, AndroidManifest.xml, Android signature, embedded Godot 4.8.0 (libgodot_android.so), and all llama.cpp arm64-v8a native libraries."
 
       - name: Upload Failure Logs on Build Error

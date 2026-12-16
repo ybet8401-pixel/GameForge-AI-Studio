@@ -155,7 +155,7 @@ data class GameProjectMetadata(
     val id: String,
     val name: String,
     val engineType: EngineType = EngineType.GODOT,
-    val engineVersion: String = "4.3-stable",
+    val engineVersion: String = "4.8-stable",
     val genre: String = "3D Game",
     val description: String = "",
     val rootPath: String = "",

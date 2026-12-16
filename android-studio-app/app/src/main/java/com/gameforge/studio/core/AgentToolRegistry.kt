@@ -374,6 +374,7 @@ class AgentToolRegistry(
     private fun handleDiagnoseError(projectRoot: File): AgentToolExecutionRecord {
         val result = godotBridge.validateProjectDeep(projectRoot)
         val errors = result.issues.filter { it.severity == "ERROR" }
+        val warnings = result.issues.filter { it.severity == "WARNING" }
         val diagText = if (errors.isEmpty()) {
             "Zero active errors detected in project files."
         } else {
@@ -383,8 +384,12 @@ class AgentToolRegistry(
         }
         return AgentToolExecutionRecord(
             tool = "diagnose_error",
-            success = true,
-            summary = "Diagnosed ${errors.size} error(s) and ${result.issues.count { it.severity == "WARNING" }} warning(s)",
+            success = result.passed,
+            summary = if (result.passed) {
+                "Diagnosed 0 errors and ${warnings.size} warning(s)"
+            } else {
+                "Diagnosed ${errors.size} error(s) and ${warnings.size} warning(s)"
+            },
             output = diagText,
             timestampEpochMs = System.currentTimeMillis()
         )
@@ -423,11 +428,7 @@ class AgentToolRegistry(
             .filter { it.isFile && it.extension.equals("gd", ignoreCase = true) }
             .forEach { script ->
                 val original = script.readText(Charsets.UTF_8)
-                val updated = original
-                    .replace(Regex("""(?m)^(\s*)export\s+var\b"""), "$1@export var")
-                    .replace(Regex("""(?m)^(\s*)onready\s+var\b"""), "$1@onready var")
-                    .replace("extends KinematicBody3D", "extends CharacterBody3D")
-                    .replace("extends Spatial", "extends Node3D")
+                val updated = repairGdScript4(original)
                 if (updated != original) {
                     val rel = script.relativeTo(projectRoot).path.replace(File.separatorChar, '/')
                     writeSandboxed(projectRoot, rel, updated, FileLifecycleStatus.MODIFYING)
@@ -576,6 +577,167 @@ class AgentToolRegistry(
     }
 
     companion object {
+        private val EXPORT_VAR_LINE_REGEX = Regex("""^(\s*)export\s+var\b""")
+        private val ONREADY_VAR_LINE_REGEX = Regex("""^(\s*)onready\s+var\b""")
+        private val EXTENDS_SPATIAL_REGEX = Regex("""\bextends\s+Spatial\b""")
+        private val KINEMATIC_2D_REGEX = Regex("""\bKinematicBody2D\b""")
+        private val KINEMATIC_3D_REGEX = Regex("""\bKinematicBody3D\b""")
+        private val KINEMATIC_GENERIC_REGEX = Regex("""\bKinematicBody\b""")
+        private val MOVE_AND_SLIDE_CALL_PREFIX_REGEX =
+            Regex("""^(\s*)(?:velocity\s*=\s*)?move_and_slide\s*\((.*)\)\s*$""")
+
+        /**
+         * Context-aware Godot 3 -> Godot 4.8.0 GDScript migrator.
+         * Preserves indentation, # comments, and quoted string literals verbatim while
+         * migrating export var, onready var, Spatial, KinematicBody{,2D,3D}, and
+         * legacy move_and_slide(<velocity>, ...) calls cleanly into valid Godot 4 syntax.
+         */
+        fun repairGdScript4(source: String): String {
+            val hadTrailingNewline = source.endsWith("\n")
+            val lines = source.split("\n")
+            val repairedLines = mutableListOf<String>()
+
+            for (rawLine in lines) {
+                val (codePart, commentPart) = splitCodeAndComment(rawLine)
+                if (codePart.isBlank()) {
+                    repairedLines.add(rawLine)
+                    continue
+                }
+
+                // Handle legacy move_and_slide(<expr>[, up_direction...]) statements safely (including nested parens)
+                val slideMatch = MOVE_AND_SLIDE_CALL_PREFIX_REGEX.matchEntire(codePart)
+                if (slideMatch != null && slideMatch.groupValues[2].isNotBlank()) {
+                    val indent = slideMatch.groupValues[1]
+                    val velocityArg = extractFirstTopLevelArg(slideMatch.groupValues[2]).trim()
+                    val suffix = if (commentPart.isNotEmpty()) " $commentPart" else ""
+                    if (velocityArg.isNotEmpty()) {
+                        if (velocityArg == "velocity") {
+                            repairedLines.add("${indent}move_and_slide()$suffix")
+                        } else {
+                            repairedLines.add("${indent}velocity = $velocityArg")
+                            repairedLines.add("${indent}move_and_slide()$suffix")
+                        }
+                        continue
+                    }
+                }
+
+                // Transform only non-string segments of codePart so string literals are never corrupted
+                val transformedCode = transformCodeSegmentsOutsideStrings(codePart) { segment, isFirstSegment ->
+                    var s = segment
+                    if (isFirstSegment) {
+                        s = EXPORT_VAR_LINE_REGEX.replace(s, "$1@export var")
+                        s = ONREADY_VAR_LINE_REGEX.replace(s, "$1@onready var")
+                    }
+                    s = EXTENDS_SPATIAL_REGEX.replace(s, "extends Node3D")
+                    s = KINEMATIC_2D_REGEX.replace(s, "CharacterBody2D")
+                    s = KINEMATIC_3D_REGEX.replace(s, "CharacterBody3D")
+                    s = KINEMATIC_GENERIC_REGEX.replace(s, "CharacterBody3D")
+                    s
+                }
+
+                repairedLines.add(transformedCode + commentPart)
+            }
+
+            val joined = repairedLines.joinToString("\n")
+            return if (hadTrailingNewline && !joined.endsWith("\n")) "$joined\n" else joined
+        }
+
+        private fun splitCodeAndComment(line: String): Pair<String, String> {
+            var inQuote: Char? = null
+            var i = 0
+            while (i < line.length) {
+                val ch = line[i]
+                if (inQuote != null) {
+                    if (ch == '\\' && i + 1 < line.length) {
+                        i += 2
+                        continue
+                    }
+                    if (ch == inQuote) inQuote = null
+                } else {
+                    if (ch == '"' || ch == '\'') {
+                        inQuote = ch
+                    } else if (ch == '#') {
+                        return line.substring(0, i) to line.substring(i)
+                    }
+                }
+                i++
+            }
+            return line to ""
+        }
+
+        private fun extractFirstTopLevelArg(argList: String): String {
+            var depth = 0
+            var inQuote: Char? = null
+            var i = 0
+            while (i < argList.length) {
+                val ch = argList[i]
+                if (inQuote != null) {
+                    if (ch == '\\' && i + 1 < argList.length) {
+                        i += 2
+                        continue
+                    }
+                    if (ch == inQuote) inQuote = null
+                } else {
+                    when (ch) {
+                        '"', '\'' -> inQuote = ch
+                        '(', '[', '{' -> depth++
+                        ')', ']', '}' -> if (depth > 0) depth--
+                        ',' -> if (depth == 0) return argList.substring(0, i)
+                    }
+                }
+                i++
+            }
+            return argList
+        }
+
+        private fun transformCodeSegmentsOutsideStrings(
+            code: String,
+            transform: (segment: String, isFirstSegment: Boolean) -> String
+        ): String {
+            val out = StringBuilder(code.length + 16)
+            val currentSegment = StringBuilder()
+            var isFirst = true
+            var inQuote: Char? = null
+            var i = 0
+
+            while (i < code.length) {
+                val ch = code[i]
+                if (inQuote != null) {
+                    out.append(ch)
+                    if (ch == '\\' && i + 1 < code.length) {
+                        out.append(code[i + 1])
+                        i += 2
+                        continue
+                    }
+                    if (ch == inQuote) {
+                        inQuote = null
+                    }
+                    i++
+                    continue
+                }
+
+                if (ch == '"' || ch == '\'') {
+                    if (currentSegment.isNotEmpty()) {
+                        out.append(transform(currentSegment.toString(), isFirst))
+                        currentSegment.clear()
+                        isFirst = false
+                    }
+                    inQuote = ch
+                    out.append(ch)
+                    i++
+                    continue
+                }
+
+                currentSegment.append(ch)
+                i++
+            }
+
+            if (currentSegment.isNotEmpty()) {
+                out.append(transform(currentSegment.toString(), isFirst))
+            }
+            return out.toString()
+        }
+
         val ALLOWED_TOOLS: Set<String> = setOf(
             "create_project",
             "create_directory",

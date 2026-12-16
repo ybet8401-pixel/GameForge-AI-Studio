@@ -106,23 +106,26 @@ class GodotExecutionBridge(
             val lines = script.readLines(Charsets.UTF_8)
             var parenBalance = 0
             lines.forEachIndexed { idx, rawLine ->
-                val codeOnly = rawLine.substringBefore('#')
+                val codeOnly = stripCommentsAndStrings(rawLine)
                 val trimmed = codeOnly.trim()
                 if (trimmed.isEmpty()) return@forEachIndexed
 
-                if (Regex("""^export\s+var\b""").containsMatchIn(trimmed)) {
+                if (EXPORT_VAR_REGEX.containsMatchIn(trimmed)) {
                     issues.add(GodotDiagnosticIssue(rel, idx + 1, "ERROR", "Godot 3 syntax 'export var' is invalid in Godot 4; use '@export var'."))
                 }
-                if (Regex("""^onready\s+var\b""").containsMatchIn(trimmed)) {
+                if (ONREADY_VAR_REGEX.containsMatchIn(trimmed)) {
                     issues.add(GodotDiagnosticIssue(rel, idx + 1, "ERROR", "Godot 3 syntax 'onready var' is invalid in Godot 4; use '@onready var'."))
                 }
-                if (trimmed.contains("KinematicBody3D") || trimmed.contains("KinematicBody")) {
+                if (KINEMATIC_2D_REGEX.containsMatchIn(trimmed)) {
+                    issues.add(GodotDiagnosticIssue(rel, idx + 1, "ERROR", "Godot 3 class 'KinematicBody2D' was replaced by 'CharacterBody2D' in Godot 4."))
+                }
+                if (KINEMATIC_3D_REGEX.containsMatchIn(trimmed)) {
                     issues.add(GodotDiagnosticIssue(rel, idx + 1, "ERROR", "Godot 3 class 'KinematicBody' was replaced by 'CharacterBody3D' in Godot 4."))
                 }
-                if (Regex("""\bextends\s+Spatial\b""").containsMatchIn(trimmed)) {
+                if (EXTENDS_SPATIAL_REGEX.containsMatchIn(trimmed)) {
                     issues.add(GodotDiagnosticIssue(rel, idx + 1, "ERROR", "Godot 3 class 'Spatial' was renamed to 'Node3D' in Godot 4."))
                 }
-                if (Regex("""\bmove_and_slide\s*\([^)]+\)""").containsMatchIn(trimmed)) {
+                if (MOVE_AND_SLIDE_ARGS_REGEX.containsMatchIn(trimmed)) {
                     issues.add(GodotDiagnosticIssue(rel, idx + 1, "ERROR", "Godot 4 CharacterBody3D.move_and_slide() takes 0 arguments (set velocity property first)."))
                 }
                 parenBalance += codeOnly.count { it == '(' } - codeOnly.count { it == ')' }
@@ -281,5 +284,45 @@ class GodotExecutionBridge(
         private val SUB_ID_REGEX = Regex("""id="([^"]+)"""")
         private val EXT_REF_REGEX = Regex("""ExtResource\("([^"]+)"\)""")
         private val SUB_REF_REGEX = Regex("""SubResource\("([^"]+)"\)""")
+        private val EXPORT_VAR_REGEX = Regex("""^export\s+var\b""")
+        private val ONREADY_VAR_REGEX = Regex("""^onready\s+var\b""")
+        private val KINEMATIC_2D_REGEX = Regex("""\bKinematicBody2D\b""")
+        private val KINEMATIC_3D_REGEX = Regex("""\bKinematicBody(?:3D)?\b""")
+        private val EXTENDS_SPATIAL_REGEX = Regex("""\bextends\s+Spatial\b""")
+        private val MOVE_AND_SLIDE_ARGS_REGEX = Regex("""\bmove_and_slide\s*\([^)]+\)""")
+
+        /**
+         * Strips # comments and quoted string literal contents from a GDScript line
+         * so syntax diagnostics never trigger false positives on comments or string text.
+         */
+        internal fun stripCommentsAndStrings(line: String): String {
+            val sb = StringBuilder(line.length)
+            var i = 0
+            var inQuote: Char? = null
+            while (i < line.length) {
+                val ch = line[i]
+                if (inQuote != null) {
+                    if (ch == '\\' && i + 1 < line.length) {
+                        i += 2
+                        continue
+                    }
+                    if (ch == inQuote) {
+                        inQuote = null
+                    }
+                    i++
+                    continue
+                }
+                when (ch) {
+                    '#' -> break
+                    '"', '\'' -> {
+                        inQuote = ch
+                        sb.append("\"\"")
+                    }
+                    else -> sb.append(ch)
+                }
+                i++
+            }
+            return sb.toString()
+        }
     }
 }
