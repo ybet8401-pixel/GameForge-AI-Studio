@@ -356,7 +356,8 @@ data class GroqModelInfo(
     val ownedBy: String = "",
     val contextWindow: Int = 8192,
     val supportsTools: Boolean = false,
-    val supportsVision: Boolean = false
+    val supportsVision: Boolean = false,
+    val supportsReasoning: Boolean = false
 )
 
 @Serializable

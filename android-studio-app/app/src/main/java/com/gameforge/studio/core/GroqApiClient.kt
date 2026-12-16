@@ -274,13 +274,16 @@ class GroqApiClient(context: Context) {
                 val supportsTools = lower.contains("llama-3.3") || lower.contains("llama-3.1") ||
                     lower.contains("qwen") || lower.contains("deepseek") || lower.contains("gpt-oss")
                 val supportsVision = lower.contains("vision") || lower.contains("llama-4")
+                val supportsReasoning = lower.contains("deepseek-r1") || lower.contains("qwq") ||
+                    lower.contains("reasoning") || lower.contains("o1") || lower.contains("o3")
 
                 GroqModelInfo(
                     id = id,
                     ownedBy = ownedBy,
                     contextWindow = ctx,
                     supportsTools = supportsTools,
-                    supportsVision = supportsVision
+                    supportsVision = supportsVision,
+                    supportsReasoning = supportsReasoning
                 )
             }.sortedBy { it.id }
         }

@@ -99,13 +99,7 @@ jobs:
           set -euo pipefail
           mkdir -p build-logs
           ./gradlew :app:processDebugMainManifest --stacktrace 2>&1 | tee build-logs/process-debug-main-manifest.log
-          MERGED_MANIFEST="app/build/intermediates/merged_manifests/debug/processDebugMainManifest/AndroidManifest.xml"
-          test -s "$MERGED_MANIFEST"
-          grep -q 'androidx.core.content.FileProvider' "$MERGED_MANIFEST"
-          grep -q 'android:resource="@xml/file_paths"' "$MERGED_MANIFEST"
-          grep -q 'org.godotengine.library.version' "$MERGED_MANIFEST"
-          grep -q 'GodotRuntimePreviewActivity' "$MERGED_MANIFEST"
-          echo "Verified merged AndroidManifest.xml cleanly resolves FileProvider and preserves Godot 4.8.0 integration."
+          python3 scripts/verify_merged_manifest.py --project-root . 2>&1 | tee build-logs/verify-merged-manifest.log
 
       - name: Compile Debug Kotlin
         run: |

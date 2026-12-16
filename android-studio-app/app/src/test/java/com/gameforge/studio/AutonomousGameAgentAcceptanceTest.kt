@@ -103,7 +103,7 @@ class AutonomousGameAgentAcceptanceTest {
         store.savePlan(
             projectId = "persisted_game",
             plan = GameDesignPlan(title = "Apex Racer", genre = "3D Racing", worldSetting = "Open City"),
-            lastCompletedPhase = GameCreationPhase.WORLD_AND_SCENE_CONSTRUCTION,
+            lastCompletedPhase = GameCreationPhase.WORLD_CREATION,
             explicitRoot = projectRoot
         )
 
@@ -116,7 +116,7 @@ class AutonomousGameAgentAcceptanceTest {
         val reloadedPlan = reloadedStore.loadPlan("persisted_game", explicitRoot = projectRoot)
         assertNotNull(reloadedPlan)
         assertEquals("Apex Racer", reloadedPlan?.plan?.title)
-        assertEquals(GameCreationPhase.WORLD_AND_SCENE_CONSTRUCTION.name, reloadedPlan?.lastCompletedPhase)
+        assertEquals(GameCreationPhase.WORLD_CREATION.name, reloadedPlan?.lastCompletedPhase)
     }
 
     @Test
