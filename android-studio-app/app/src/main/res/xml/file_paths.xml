@@ -1,8 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
-<paths>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- GAMEFORGE AI STUDIO workspace, exports, engines, and local GGUF models -->
     <files-path name="gameforge_projects" path="GAMEFORGE_PROJECTS/" />
     <files-path name="projects" path="projects/" />
     <files-path name="exports" path="exports/" />
     <files-path name="engines" path="engines/" />
     <files-path name="models" path="models/" />
+
+    <!-- Preserved paths required by org.godotengine:godot:4.8.0.stable (godot_provider_paths.xml) -->
+    <files-path name="filesRoot" path="/" />
+    <external-path name="public" path="." />
+    <external-files-path name="app" path="." />
 </paths>

@@ -81,13 +81,31 @@ jobs:
             echo "Configuration error: incompatible llama_kv_self_clear found in llama_jni.cpp"
             exit 1
           fi
-          echo "Pre-build guard passed: NDK 27.0.12077973, CMake 3.22.1, arm64-v8a only, GGML_LLAMAFILE=OFF, llama.cpp b4466 ready."
+          grep -q 'tools:replace="android:resource"' app/src/main/AndroidManifest.xml
+          grep -q 'name="gameforge_projects"' app/src/main/res/xml/file_paths.xml
+          grep -q 'name="filesRoot"' app/src/main/res/xml/file_paths.xml
+          grep -q 'name="public"' app/src/main/res/xml/file_paths.xml
+          grep -q 'name="app"' app/src/main/res/xml/file_paths.xml
+          echo "Pre-build guard passed: NDK 27.0.12077973, CMake 3.22.1, arm64-v8a only, GGML_LLAMAFILE=OFF, llama.cpp b4466, and merged FileProvider config ready."
 
       - name: Inspect Registered Gradle Tasks
         run: |
           set -euo pipefail
           mkdir -p build-logs
           ./gradlew :app:tasks --all 2>&1 | tee build-logs/gradle-tasks.log
+
+      - name: Process & Verify Merged Debug Manifest
+        run: |
+          set -euo pipefail
+          mkdir -p build-logs
+          ./gradlew :app:processDebugMainManifest --stacktrace 2>&1 | tee build-logs/process-debug-main-manifest.log
+          MERGED_MANIFEST="app/build/intermediates/merged_manifests/debug/processDebugMainManifest/AndroidManifest.xml"
+          test -s "$MERGED_MANIFEST"
+          grep -q 'androidx.core.content.FileProvider' "$MERGED_MANIFEST"
+          grep -q 'android:resource="@xml/file_paths"' "$MERGED_MANIFEST"
+          grep -q 'org.godotengine.library.version' "$MERGED_MANIFEST"
+          grep -q 'GodotRuntimePreviewActivity' "$MERGED_MANIFEST"
+          echo "Verified merged AndroidManifest.xml cleanly resolves FileProvider and preserves Godot 4.8.0 integration."
 
       - name: Compile Debug Kotlin
         run: |
