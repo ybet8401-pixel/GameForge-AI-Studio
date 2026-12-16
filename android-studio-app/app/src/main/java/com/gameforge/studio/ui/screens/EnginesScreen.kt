@@ -141,7 +141,12 @@ fun EnginesScreen(
                             ModelLifecycleState.DOWNLOADING -> "Downloading..."
                             ModelLifecycleState.VERIFYING -> "Verifying..."
                             ModelLifecycleState.LOADING -> "Loading..."
-                            else -> if (modelState.memoryWarning != null) "Acknowledge & Download" else "Download & Verify Model"
+                            else -> when {
+                                modelState.downloadedBytes > 0L && !modelState.sha256Verified ->
+                                    "Resume (${modelState.downloadedBytes / (1024L * 1024L)} MB)"
+                                modelState.memoryWarning != null -> "Acknowledge & Download"
+                                else -> "Download & Verify Model"
+                            }
                         },
                         icon = when (modelState.lifecycleState) {
                             ModelLifecycleState.LOADED, ModelLifecycleState.READY -> Icons.Rounded.Memory
@@ -174,7 +179,7 @@ fun EnginesScreen(
         item {
             SectionHeader(
                 title = "Godot 4.8.0 Engine Runtime (Embedded + External)",
-                subtitle = "In-app libgodot_android.so preview bundled · Optional external editor & export templates",
+                subtitle = "In-app libgodot_android.so preview bundled · Resumable HTTP Range downloads",
                 actionLabel = "Refresh",
                 onAction = { viewModel.refreshEngines() }
             )
@@ -209,22 +214,42 @@ fun EnginesScreen(
                     fontFamily = FontFamily.Monospace
                 )
                 Text(
-                    text = "External Editor APK: ${if (godotStatus.editorPackageInstalled) "Installed (${godotStatus.installedPackageVersion})" else "Optional (org.godotengine.editor.v4)"}",
+                    text = "External Editor APK: ${
+                        when {
+                            godotStatus.editorPackageInstalled -> "Installed (${godotStatus.installedPackageVersion})"
+                            godotStatus.editorApkCachedPath != null -> "Cached & Verified (Tap Install)"
+                            godotStatus.apkPartialBytes > 0L -> "Partial Saved (${godotStatus.apkPartialBytes / (1024L * 1024L)} MB · Resumable)"
+                            else -> "Optional (org.godotengine.editor.v4)"
+                        }
+                    }",
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontFamily.Monospace
                 )
                 Text(
-                    text = "Export Templates (.tpz): ${if (godotStatus.exportTemplatesInstalled) "Verified (${godotStatus.templatesVerifiedBytes / (1024 * 1024)} MB)" else "Not Downloaded"}",
+                    text = "Export Templates (.tpz): ${
+                        when {
+                            godotStatus.exportTemplatesInstalled -> "Verified (${godotStatus.templatesVerifiedBytes / (1024L * 1024L)} MB)"
+                            godotStatus.templatesPartialBytes > 0L -> "Partial Saved (${godotStatus.templatesPartialBytes / (1024L * 1024L)} MB · Resumable)"
+                            else -> "Not Downloaded"
+                        }
+                    }",
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontFamily.Monospace
                 )
 
-                if (godotStatus.isDownloading) {
+                if (godotStatus.isDownloading || godotStatus.templatesPartialBytes > 0L || godotStatus.apkPartialBytes > 0L) {
                     Spacer(Modifier.height(10.dp))
                     LinearProgressIndicator(
                         progress = { godotStatus.downloadProgress },
                         modifier = Modifier.fillMaxWidth().height(7.dp),
                         color = StudioBlue
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "${(godotStatus.downloadProgress * 100).toInt()}% · ${godotStatus.downloadStatus}",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
 
@@ -239,10 +264,15 @@ fun EnginesScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     PrimaryActionButton(
-                        text = if (godotStatus.editorApkCachedPath != null) "Install Editor APK" else "External Godot APK",
+                        text = when {
+                            godotStatus.editorApkCachedPath != null -> "Install Editor APK"
+                            godotStatus.apkPartialBytes > 0L -> "Resume APK (${godotStatus.apkPartialBytes / (1024L * 1024L)} MB)"
+                            godotStatus.error != null && godotStatus.downloadTarget == "EDITOR_APK" -> "Retry Editor APK"
+                            else -> "External Godot APK"
+                        },
                         icon = Icons.Rounded.Download,
                         containerColor = StudioBlue,
-                        enabled = !godotStatus.isDownloading && (godotStatus.editorApkCachedPath != null || engines.any { it.type == EngineType.GODOT && it.primaryDownloadUrl != null }),
+                        enabled = !godotStatus.isDownloading,
                         onClick = {
                             if (godotStatus.editorApkCachedPath != null) {
                                 viewModel.installCachedGodotApk()
@@ -253,9 +283,14 @@ fun EnginesScreen(
                         modifier = Modifier.weight(1f)
                     )
                     SecondaryActionButton(
-                        text = "Templates",
+                        text = when {
+                            godotStatus.exportTemplatesInstalled -> "Re-verify"
+                            godotStatus.templatesPartialBytes > 0L -> "Resume (${godotStatus.templatesPartialBytes / (1024L * 1024L)} MB)"
+                            godotStatus.error != null && godotStatus.downloadTarget == "EXPORT_TEMPLATES" -> "Retry"
+                            else -> "Templates"
+                        },
                         icon = Icons.Rounded.CloudUpload,
-                        enabled = !godotStatus.isDownloading && engines.any { it.type == EngineType.GODOT && it.exportTemplatesUrl != null },
+                        enabled = !godotStatus.isDownloading,
                         onClick = { viewModel.downloadGodotTemplates() }
                     )
                 }
@@ -281,6 +316,12 @@ fun EnginesScreen(
                     StatusIndicatorLabel("Release feed error", SemanticTone.ERROR)
                     Spacer(Modifier.height(4.dp))
                     Text(err, style = MaterialTheme.typography.bodySmall)
+                    Spacer(Modifier.height(8.dp))
+                    SecondaryActionButton(
+                        text = "Retry Feed",
+                        icon = Icons.Rounded.Refresh,
+                        onClick = { viewModel.refreshEngines() }
+                    )
                 }
             }
         }

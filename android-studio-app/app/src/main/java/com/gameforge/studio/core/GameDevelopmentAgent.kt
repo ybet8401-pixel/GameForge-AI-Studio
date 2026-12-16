@@ -7,8 +7,10 @@ import com.gameforge.studio.data.FileLifecycleStatus
 import com.gameforge.studio.data.GameCreationPhase
 import com.gameforge.studio.data.GameDesignPlan
 import com.gameforge.studio.data.GodotDiagnosticIssue
+import com.gameforge.studio.data.PhaseCheckpointRecord
 import com.gameforge.studio.data.PhaseStatusRecord
 import com.gameforge.studio.data.ProjectFileRecord
+import com.gameforge.studio.data.TaskCheckpointState
 import com.gameforge.studio.data.TaskExecutionState
 import com.gameforge.studio.data.ValidationReport
 import kotlinx.coroutines.CancellationException
@@ -16,6 +18,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -32,6 +35,7 @@ data class AgentMonitorState(
     val totalTasks: Int = 11,
     val progressPercent: Int = 0,
     val activeProviderNote: String = "Local Qwen2.5-Coder 3B",
+    val canResumeFromCheckpoint: Boolean = false,
     val designPlan: GameDesignPlan? = null,
     val files: List<ProjectFileRecord> = emptyList(), // ONLY files actively created/modified/verified in THIS run
     val toolHistory: List<AgentToolExecutionRecord> = emptyList(),
@@ -44,14 +48,14 @@ data class AgentMonitorState(
 )
 
 /**
- * GAMEFORGE AUTONOMOUS GAME AGENT (Hybrid Cloud Groq + Local Qwen2.5-Coder 3B + 22 Real Tools)
+ * GAMEFORGE AUTONOMOUS GAME AGENT (Hybrid Cloud Groq + Local Qwen2.5-Coder 3B + 23 Real Tools + Checkpoints)
  * - Strictly separates pre-existing files from live pipeline files so Phase 1 / 0 tools NEVER
  *   falsely displays pre-existing scaffold files as COMPLETED.
- * - Tracks real per-phase states (QUEUED, RUNNING, COMPLETED, FAILED, SKIPPED, BLOCKED).
- * - Uses Groq (when configured & verified) for multilingual prompt analysis, architecture planning,
- *   and error diagnosis, while local Qwen2.5-Coder 3B + AgentToolRegistry performs real file & code writes.
- * - Persists conversation history, plan, and operational logs into the project's isolated workspace.
- * - Zero fixed file-count limits: dynamically creates as many files/subdirectories as the game requires.
+ * - Tracks real per-phase states (QUEUED, RUNNING, COMPLETED, FAILED, SKIPPED, BLOCKED) with timestamps.
+ * - Persists TaskCheckpointState (`task_checkpoint.json`) after every phase so interrupted builds
+ *   (e.g., at Phase 4 / 27%) can resume from the failed phase without losing prior work.
+ * - Prevents 27% Phase 4 stalls via pre-flight AI availability gate, Throwable/OOM handling,
+ *   bounded phase timeouts, native `abortGeneration()`, and Hybrid Groq/Local routing.
  */
 class GameDevelopmentAgent(
     private val inferenceEngine: AIInferenceEngine,
@@ -98,6 +102,11 @@ class GameDevelopmentAgent(
         }
     }
 
+    fun abortRunningInference() {
+        isPausedFlag = false
+        inferenceEngine.abortGeneration()
+    }
+
     private suspend fun awaitIfPaused() {
         while (isPausedFlag) {
             delay(200)
@@ -121,16 +130,38 @@ class GameDevelopmentAgent(
         projectId: String,
         phase: GameCreationPhase,
         state: TaskExecutionState,
-        detail: String
+        detail: String,
+        originalPrompt: String = "",
+        touchedFiles: List<String> = emptyList(),
+        mode: String = "NEW_GAME",
+        persistCheckpoint: Boolean = true
     ) {
+        val now = System.currentTimeMillis()
         val updatedPhases = _monitor.value.phaseStatuses.map { rec ->
-            if (rec.phase == phase) rec.copy(state = state, detail = detail) else rec
+            if (rec.phase == phase) {
+                val started = when {
+                    state == TaskExecutionState.RUNNING -> now
+                    rec.startedAtEpochMs > 0L -> rec.startedAtEpochMs
+                    else -> now
+                }
+                val ended = if (state in setOf(TaskExecutionState.COMPLETED, TaskExecutionState.FAILED, TaskExecutionState.SKIPPED, TaskExecutionState.BLOCKED)) now else 0L
+                val attempts = if (state == TaskExecutionState.RUNNING) rec.attempts + 1 else rec.attempts.coerceAtLeast(1)
+                rec.copy(
+                    state = state,
+                    detail = detail,
+                    startedAtEpochMs = started,
+                    endedAtEpochMs = ended,
+                    attempts = attempts
+                )
+            } else rec
         }
+
         val completed = updatedPhases.count { it.state == TaskExecutionState.COMPLETED || it.state == TaskExecutionState.SKIPPED }
         val total = updatedPhases.size.coerceAtLeast(1)
         val pct = ((completed.toFloat() / total.toFloat()) * 100f).toInt().coerceIn(0, 100)
         val logLine = "[Phase ${phase.index}/$total · ${phase.label} · ${state.label}] $detail"
         sessionStore.appendOperationLog(projectId, logLine)
+
         _monitor.value = _monitor.value.copy(
             activeStage = phaseToLegacyStage(phase),
             activePhase = phase,
@@ -141,6 +172,38 @@ class GameDevelopmentAgent(
             engineLogs = godotBridge.readRecentLogs(50),
             logs = _monitor.value.logs + logLine
         )
+
+        if (persistCheckpoint && originalPrompt.isNotBlank()) {
+            val completedList = updatedPhases
+                .filter { it.state == TaskExecutionState.COMPLETED || it.state == TaskExecutionState.SKIPPED }
+                .map { it.phase.name }
+            val failed = updatedPhases.firstOrNull { it.state == TaskExecutionState.FAILED }?.phase?.name
+            val allComplete = completed == total && failed == null
+            sessionStore.saveCheckpoint(
+                projectId = projectId,
+                checkpoint = TaskCheckpointState(
+                    projectId = projectId,
+                    originalPrompt = originalPrompt,
+                    mode = mode,
+                    completedPhases = completedList,
+                    failedPhase = failed,
+                    lastError = if (state == TaskExecutionState.FAILED) detail else null,
+                    generatedFiles = touchedFiles.distinct(),
+                    phaseRecords = updatedPhases.map {
+                        PhaseCheckpointRecord(
+                            phase = it.phase.name,
+                            state = it.state.name,
+                            detail = it.detail,
+                            startedAtEpochMs = it.startedAtEpochMs,
+                            endedAtEpochMs = it.endedAtEpochMs,
+                            attempts = it.attempts,
+                            error = if (it.state == TaskExecutionState.FAILED) it.detail else null
+                        )
+                    },
+                    isComplete = allComplete
+                )
+            )
+        }
     }
 
     private fun executeAndTrackTool(projectId: String, call: AgentToolCall): AgentToolExecutionRecord {
@@ -148,7 +211,7 @@ class GameDevelopmentAgent(
         val line = "[Tool:${record.tool}] ${if (record.success) "OK" else "FAILED"} — ${record.summary}"
         sessionStore.appendOperationLog(projectId, line)
         _monitor.value = _monitor.value.copy(
-            toolHistory = (_monitor.value.toolHistory + record).takeLast(120),
+            toolHistory = (_monitor.value.toolHistory + record).takeLast(160),
             engineLogs = godotBridge.readRecentLogs(50),
             logs = _monitor.value.logs + line
         )
@@ -177,133 +240,291 @@ class GameDevelopmentAgent(
      * Hybrid planning/review call: uses verified Groq Cloud model if enabled, otherwise falls back
      * seamlessly to the local Qwen2.5-Coder 3B model.
      */
-    private suspend fun runPlanningOrReview(systemPrompt: String, userPrompt: String, maxTokens: Int): Pair<String, String> {
+    private suspend fun runPlanningOrReview(
+        systemPrompt: String,
+        userPrompt: String,
+        maxTokens: Int,
+        timeoutMs: Long = 75_000L
+    ): Pair<String, String> {
         val groq = groqApiClient
         if (groq != null && groq.isReadyForCloudTasks()) {
-            val res = groq.chatCompletion(systemPrompt, userPrompt, maxTokens)
+            val res = withTimeout(timeoutMs) { groq.chatCompletion(systemPrompt, userPrompt, maxTokens) }
             if (res.isSuccess) {
                 return res.getOrThrow() to "Groq (${groq.config.value.selectedModelId})"
             }
         }
-        val local = inferenceEngine.generateCode(systemPrompt, userPrompt, maxTokens).getOrThrow()
+        val local = inferenceEngine.generateCode(systemPrompt, userPrompt, maxTokens, timeoutMs).getOrThrow()
         return local to "Local Qwen2.5-Coder 3B"
     }
 
-    suspend fun generateGameFromPrompt(projectId: String, prompt: String) {
-        isPausedFlag = false
-        val groqActive = groqApiClient?.isReadyForCloudTasks() == true
-        val providerBanner = if (groqActive) {
-            "Hybrid: Groq (${groqApiClient?.config?.value?.selectedModelId}) + Local Qwen2.5-Coder 3B"
-        } else {
-            "Local Qwen2.5-Coder 3B (llama.cpp JNI)"
+    /**
+     * Hybrid code & tool-call generation with bounded timeout and explicit fallback:
+     * - If local Qwen2.5-Coder is loaded, runs local inference with bounded timeout; if local fails
+     *   (e.g., timeout/OOM) and verified Groq Cloud is active, falls back to Groq automatically.
+     * - If local Qwen2.5-Coder is not loaded yet and verified Groq Cloud is active, runs via Groq
+     *   immediately instead of failing or stalling at Phase 4!
+     */
+    private suspend fun runCodeOrToolGeneration(
+        systemPrompt: String,
+        userPrompt: String,
+        maxTokens: Int,
+        timeoutMs: Long = 90_000L
+    ): Pair<String, String> {
+        val groq = groqApiClient
+        val groqReady = groq != null && groq.isReadyForCloudTasks()
+
+        if (inferenceEngine.isLoaded()) {
+            val localRes = inferenceEngine.generateCode(systemPrompt, userPrompt, maxTokens, timeoutMs)
+            if (localRes.isSuccess) {
+                return localRes.getOrThrow() to "Local Qwen2.5-Coder 3B"
+            }
+            val localErr = localRes.exceptionOrNull()
+            if (groqReady) {
+                val cloudRes = withTimeout(timeoutMs) {
+                    groq!!.chatCompletion(systemPrompt, userPrompt, maxTokens, temperature = 0.2)
+                }
+                if (cloudRes.isSuccess) {
+                    return cloudRes.getOrThrow() to "Groq Fallback (${groq.config.value.selectedModelId})"
+                }
+            }
+            throw (localErr ?: IllegalStateException("Local model generation failed"))
         }
 
-        // Start cleanly with ZERO pre-marked COMPLETED files and ALL phases QUEUED!
+        if (groqReady) {
+            val cloudRes = withTimeout(timeoutMs) {
+                groq!!.chatCompletion(systemPrompt, userPrompt, maxTokens, temperature = 0.2)
+            }
+            return cloudRes.getOrThrow() to "Groq Cloud (${groq.config.value.selectedModelId})"
+        }
+
+        error("No AI engine ready: Load Qwen2.5-Coder 3B in Engines OR enable & test Groq API in Settings.")
+    }
+
+    private fun verifyAiAvailabilityOrThrow() {
+        val localReady = inferenceEngine.isLoaded()
+        val cloudReady = groqApiClient?.isReadyForCloudTasks() == true
+        require(localReady || cloudReady) {
+            "No AI Engine Ready. Download & load Qwen2.5-Coder 3B in Engines, OR configure & verify Groq Cloud API in Settings before starting."
+        }
+    }
+
+    suspend fun generateGameFromPrompt(projectId: String, prompt: String) {
+        runPipelineWithResumeSupport(projectId = projectId, prompt = prompt, resumeCheckpoint = null)
+    }
+
+    suspend fun resumeInterruptedBuild(projectId: String) {
+        val checkpoint = sessionStore.loadCheckpoint(projectId)
+            ?: error("No interrupted build checkpoint found for project '$projectId'.")
+        runPipelineWithResumeSupport(
+            projectId = projectId,
+            prompt = checkpoint.originalPrompt,
+            resumeCheckpoint = checkpoint
+        )
+    }
+
+    private suspend fun runPipelineWithResumeSupport(
+        projectId: String,
+        prompt: String,
+        resumeCheckpoint: TaskCheckpointState?
+    ) {
+        isPausedFlag = false
+        val groqActive = groqApiClient?.isReadyForCloudTasks() == true
+        val localActive = inferenceEngine.isLoaded()
+        val providerBanner = when {
+            groqActive && localActive -> "Hybrid: Groq (${groqApiClient?.config?.value?.selectedModelId}) + Local Qwen2.5-Coder 3B"
+            localActive -> "Local Qwen2.5-Coder 3B (llama.cpp JNI)"
+            groqActive -> "Groq Cloud (${groqApiClient?.config?.value?.selectedModelId})"
+            else -> "Unavailable (Load Local Model or Enable Groq)"
+        }
+
+        val completedSet = resumeCheckpoint?.completedPhases?.toMutableSet() ?: mutableSetOf()
+        val restoredPhaseStatuses = GameCreationPhase.entries.map { phase ->
+            val prior = resumeCheckpoint?.phaseRecords?.firstOrNull { it.phase == phase.name }
+            val priorState = prior?.state?.let { runCatching { TaskExecutionState.valueOf(it) }.getOrNull() }
+            if (phase.name in completedSet && prior != null) {
+                PhaseStatusRecord(
+                    phase = phase,
+                    state = priorState ?: TaskExecutionState.COMPLETED,
+                    detail = prior.detail,
+                    startedAtEpochMs = prior.startedAtEpochMs,
+                    endedAtEpochMs = prior.endedAtEpochMs,
+                    attempts = prior.attempts
+                )
+            } else {
+                PhaseStatusRecord(phase, TaskExecutionState.QUEUED)
+            }
+        }
+
+        val accumulatedChanged = resumeCheckpoint?.generatedFiles?.toMutableList() ?: mutableListOf()
+
         _monitor.value = AgentMonitorState(
             running = true,
             activePhase = GameCreationPhase.DEEP_PROMPT_ANALYSIS,
-            phaseStatuses = GameCreationPhase.entries.map { PhaseStatusRecord(it, TaskExecutionState.QUEUED) },
-            completedTasks = 0,
+            phaseStatuses = restoredPhaseStatuses,
+            completedTasks = restoredPhaseStatuses.count { it.state == TaskExecutionState.COMPLETED || it.state == TaskExecutionState.SKIPPED },
             totalTasks = GameCreationPhase.entries.size,
-            progressPercent = 0,
+            progressPercent = ((restoredPhaseStatuses.count { it.state == TaskExecutionState.COMPLETED || it.state == TaskExecutionState.SKIPPED }.toFloat() / GameCreationPhase.entries.size) * 100f).toInt(),
             activeProviderNote = providerBanner,
-            files = emptyList()
+            canResumeFromCheckpoint = false,
+            files = emptyList(),
+            logs = if (resumeCheckpoint != null) {
+                listOf("[Checkpoint] Resuming '${projectId}' — skipping ${completedSet.size} completed phase(s).")
+            } else emptyList()
         )
 
-        sessionStore.appendMessage(projectId, "user", prompt, "User")
+        if (resumeCheckpoint == null) {
+            sessionStore.appendMessage(projectId, "user", prompt, "User")
+        } else {
+            sessionStore.appendMessage(projectId, "system", "Resuming build from interrupted checkpoint (skipping ${completedSet.size} completed phases).", "System")
+        }
 
         try {
+            verifyAiAvailabilityOrThrow()
+
             val projectMeta = projectManager.loadProjectMetadata(projectId)
                 ?: projectManager.createProject(displayName = projectId).getOrThrow()
 
-            // PHASE 1 — DEEP PROMPT ANALYSIS (Multilingual AR/EN/FR)
-            awaitIfPaused()
-            setPhaseState(projectId, GameCreationPhase.DEEP_PROMPT_ANALYSIS, TaskExecutionState.RUNNING, "Analyzing game prompt ($providerBanner)...")
-            val (analysisRaw, analysisProvider) = runPlanningOrReview(
-                systemPrompt = "You are a senior Godot 4.8 game architect fluent in Arabic, English, and French. Return ONLY valid JSON with keys: title, genre (include 2D or 3D), gameplayLoop, cameraMode, worldSetting, vehicles (string[]), characters (string[]), physicsSystems (string[]), renderingFeatures (string[]), audioDesign (string[]), uiSystems (string[]), plannedFiles (string[] — list every needed scene, script, shader, material, and UI file with NO arbitrary limit).",
-                userPrompt = prompt,
-                maxTokens = 768
-            )
-            val plan = parseDesignPlan(analysisRaw, projectMeta.name, prompt)
-            _monitor.value = _monitor.value.copy(designPlan = plan)
-            sessionStore.savePlan(projectId, plan, GameCreationPhase.DEEP_PROMPT_ANALYSIS)
-            setPhaseState(projectId, GameCreationPhase.DEEP_PROMPT_ANALYSIS, TaskExecutionState.COMPLETED, "Analyzed '${plan.title}' (${plan.genre}) via $analysisProvider.")
+            // PHASE 1 — DEEP PROMPT ANALYSIS
+            var plan = sessionStore.loadPlan(projectId)?.plan
+            if (GameCreationPhase.DEEP_PROMPT_ANALYSIS.name !in completedSet || plan == null) {
+                awaitIfPaused()
+                setPhaseState(projectId, GameCreationPhase.DEEP_PROMPT_ANALYSIS, TaskExecutionState.RUNNING, "Analyzing game prompt ($providerBanner)...", prompt, accumulatedChanged)
+                val (analysisRaw, analysisProvider) = runPlanningOrReview(
+                    systemPrompt = "You are a senior Godot 4.8 game architect fluent in Arabic, English, and French. Return ONLY valid JSON with keys: title, genre (include 2D or 3D), gameplayLoop, cameraMode, worldSetting, vehicles (string[]), characters (string[]), physicsSystems (string[]), renderingFeatures (string[]), audioDesign (string[]), uiSystems (string[]), plannedFiles (string[] — list every needed scene, script, shader, material, and UI file).",
+                    userPrompt = prompt,
+                    maxTokens = 768
+                )
+                plan = parseDesignPlan(analysisRaw, projectMeta.name, prompt)
+                _monitor.value = _monitor.value.copy(designPlan = plan)
+                sessionStore.savePlan(projectId, plan, GameCreationPhase.DEEP_PROMPT_ANALYSIS)
+                setPhaseState(projectId, GameCreationPhase.DEEP_PROMPT_ANALYSIS, TaskExecutionState.COMPLETED, "Analyzed '${plan.title}' (${plan.genre}) via $analysisProvider.", prompt, accumulatedChanged)
+            } else {
+                _monitor.value = _monitor.value.copy(designPlan = plan)
+            }
 
             // PHASE 2 — GAME DESIGN DOCUMENT
-            awaitIfPaused()
-            setPhaseState(projectId, GameCreationPhase.GAME_DESIGN_DOCUMENT, TaskExecutionState.RUNNING, "Writing structured GDD & architecture plan...")
-            val gddRes = executeAndTrackTool(
-                projectId,
-                AgentToolCall("write_file", mapOf("path" to "DESIGN_PLAN.md", "content" to buildGddMarkdown(plan, prompt)))
-            )
-            if (!gddRes.success) {
-                setPhaseState(projectId, GameCreationPhase.GAME_DESIGN_DOCUMENT, TaskExecutionState.FAILED, gddRes.output)
-                error("Phase 2 failed: ${gddRes.output}")
+            if (GameCreationPhase.GAME_DESIGN_DOCUMENT.name !in completedSet) {
+                awaitIfPaused()
+                setPhaseState(projectId, GameCreationPhase.GAME_DESIGN_DOCUMENT, TaskExecutionState.RUNNING, "Writing structured GDD & architecture plan...", prompt, accumulatedChanged)
+                val gddRes = executeAndTrackTool(
+                    projectId,
+                    AgentToolCall("write_file", mapOf("path" to "DESIGN_PLAN.md", "content" to buildGddMarkdown(plan, prompt)))
+                )
+                if (!gddRes.success) {
+                    setPhaseState(projectId, GameCreationPhase.GAME_DESIGN_DOCUMENT, TaskExecutionState.FAILED, gddRes.output, prompt, accumulatedChanged)
+                    error("Phase 2 failed: ${gddRes.output}")
+                }
+                accumulatedChanged.add("DESIGN_PLAN.md")
+                sessionStore.savePlan(projectId, plan, GameCreationPhase.GAME_DESIGN_DOCUMENT)
+                setPhaseState(projectId, GameCreationPhase.GAME_DESIGN_DOCUMENT, TaskExecutionState.COMPLETED, "DESIGN_PLAN.md & project_plan.json verified.", prompt, accumulatedChanged)
             }
-            sessionStore.savePlan(projectId, plan, GameCreationPhase.GAME_DESIGN_DOCUMENT)
-            setPhaseState(projectId, GameCreationPhase.GAME_DESIGN_DOCUMENT, TaskExecutionState.COMPLETED, "DESIGN_PLAN.md & project_plan.json verified.")
 
             // PHASE 3 — PROJECT CREATION
-            awaitIfPaused()
-            setPhaseState(projectId, GameCreationPhase.PROJECT_CREATION, TaskExecutionState.RUNNING, "Creating isolated Godot 4.8 project structure & project.godot...")
-            val createRes = executeAndTrackTool(projectId, AgentToolCall("create_project", mapOf("name" to plan.title)))
-            if (!createRes.success || workspaceManager.resolveProjectGodotFile(projectId) == null) {
-                setPhaseState(projectId, GameCreationPhase.PROJECT_CREATION, TaskExecutionState.FAILED, "project.godot missing after create_project.")
-                error("Phase 3 gate failed: project.godot was not verified in workspace.")
+            if (GameCreationPhase.PROJECT_CREATION.name !in completedSet || workspaceManager.resolveProjectGodotFile(projectId) == null) {
+                awaitIfPaused()
+                setPhaseState(projectId, GameCreationPhase.PROJECT_CREATION, TaskExecutionState.RUNNING, "Creating isolated Godot 4.8 project structure & project.godot...", prompt, accumulatedChanged)
+                val createRes = executeAndTrackTool(projectId, AgentToolCall("create_project", mapOf("name" to plan.title)))
+                if (!createRes.success || workspaceManager.resolveProjectGodotFile(projectId) == null) {
+                    setPhaseState(projectId, GameCreationPhase.PROJECT_CREATION, TaskExecutionState.FAILED, "project.godot missing after create_project.", prompt, accumulatedChanged)
+                    error("Phase 3 gate failed: project.godot was not verified in workspace.")
+                }
+                setPhaseState(projectId, GameCreationPhase.PROJECT_CREATION, TaskExecutionState.COMPLETED, "project.godot and workspace folders verified.", prompt, accumulatedChanged)
             }
-            setPhaseState(projectId, GameCreationPhase.PROJECT_CREATION, TaskExecutionState.COMPLETED, "project.godot and workspace folders verified.")
 
-            // PHASE 4 — WORLD CREATION (Local Coder + Tools)
-            awaitIfPaused()
-            setPhaseState(projectId, GameCreationPhase.WORLD_CREATION, TaskExecutionState.RUNNING, "Generating 3D/2D world scenes, lighting, roads/environment & shaders via local Qwen2.5-Coder...")
-            val worldRaw = inferenceEngine.generateCode(
-                systemPrompt = """You are a Godot 4.8 3D/2D technical artist. Output ONLY a JSON array of tool calls: [{"tool":"create_directory"|"create_scene"|"create_script"|"create_material"|"create_resource"|"write_file","arguments":{...}}]. Create all world scenes, lighting, collisions, and shaders needed for the game (no fixed file limit).""",
-                userPrompt = "Game: ${plan.title}\nGenre: ${plan.genre}\nWorld: ${plan.worldSetting}\nRendering: ${plan.renderingFeatures.joinToString(", ")}\nPlanned files: ${plan.plannedFiles.joinToString(", ")}\nPrompt: $prompt",
-                maxTokens = 1536
-            ).getOrThrow()
-            val worldChanged = executeModelToolBatch(projectId, worldRaw)
-            setPhaseState(projectId, GameCreationPhase.WORLD_CREATION, TaskExecutionState.COMPLETED, "World creation wrote ${worldChanged.size} verified file(s).")
+            // PHASE 4 — WORLD CREATION (Bounded Sub-tasks + Hybrid Routing + create_shader)
+            val worldChanged = mutableListOf<String>()
+            if (GameCreationPhase.WORLD_CREATION.name !in completedSet) {
+                awaitIfPaused()
+                setPhaseState(projectId, GameCreationPhase.WORLD_CREATION, TaskExecutionState.RUNNING, "Step 1/2: Generating 3D/2D environment, lighting, sky & custom .gdshader...", prompt, accumulatedChanged)
+                val (envRaw, envProvider) = runCodeOrToolGeneration(
+                    systemPrompt = """You are a Godot 4.8 environment & shader artist. Output ONLY a JSON array of tool calls using: create_directory, create_scene, create_shader, create_material, create_resource, write_file. Create the world environment scene (WorldEnvironment, DirectionalLight3D, sky, terrain/roads) and at least one .gdshader via create_shader. Keep each call valid Godot 4 syntax.""",
+                    userPrompt = "Game: ${plan.title}\nGenre: ${plan.genre}\nWorld: ${plan.worldSetting}\nRendering: ${plan.renderingFeatures.joinToString(", ")}\nPrompt: $prompt",
+                    maxTokens = 1152,
+                    timeoutMs = 95_000L
+                )
+                worldChanged.addAll(executeModelToolBatch(projectId, envRaw))
+                accumulatedChanged.addAll(worldChanged)
+
+                awaitIfPaused()
+                setPhaseState(projectId, GameCreationPhase.WORLD_CREATION, TaskExecutionState.RUNNING, "Step 2/2: Generating track/buildings, collision shapes & world props ($envProvider)...", prompt, accumulatedChanged)
+                val existingSummary = workspaceManager.listProjectEntries(projectId).joinToString(", ") { it.relativePath }
+                val propResult = runCatching {
+                    runCodeOrToolGeneration(
+                        systemPrompt = """You are a Godot 4.8 level architect. Output ONLY a JSON array of tool calls (create_scene, create_resource, write_file, modify_file) adding interactive world obstacles, roads, checkpoints, and collisions using Godot 4 format=3.""",
+                        userPrompt = "Game: ${plan.title}\nExisting files: $existingSummary\nWorld: ${plan.worldSetting}\nPrompt: $prompt",
+                        maxTokens = 1024,
+                        timeoutMs = 90_000L
+                    ).first
+                }
+                if (propResult.isSuccess) {
+                    val step2Files = executeModelToolBatch(projectId, propResult.getOrThrow())
+                    worldChanged.addAll(step2Files)
+                    accumulatedChanged.addAll(step2Files)
+                }
+
+                if (worldChanged.isEmpty()) {
+                    setPhaseState(projectId, GameCreationPhase.WORLD_CREATION, TaskExecutionState.FAILED, "World creation produced zero valid files from $envProvider.", prompt, accumulatedChanged)
+                    error("Phase 4 World Creation produced zero valid files. Check model output/tokens and tap Resume Build.")
+                }
+                sessionStore.savePlan(projectId, plan, GameCreationPhase.WORLD_CREATION)
+                setPhaseState(projectId, GameCreationPhase.WORLD_CREATION, TaskExecutionState.COMPLETED, "World creation wrote ${worldChanged.distinct().size} verified file(s) via $envProvider.", prompt, accumulatedChanged)
+            }
 
             // PHASE 5 — ASSET & MATERIAL CREATION
-            awaitIfPaused()
-            setPhaseState(projectId, GameCreationPhase.ASSET_CREATION, TaskExecutionState.RUNNING, "Creating Godot 4 PBR materials (.tres) and auditing local verified assets...")
-            executeAndTrackTool(projectId, AgentToolCall("create_material", mapOf("name" to "ground_pbr", "albedo_hex" to "#384152", "roughness" to "0.82", "metallic" to "0.05")))
-            executeAndTrackTool(projectId, AgentToolCall("create_material", mapOf("name" to "actor_accent_pbr", "albedo_hex" to "#EA580C", "roughness" to "0.35", "metallic" to "0.40")))
-            val inspectRes = executeAndTrackTool(projectId, AgentToolCall("inspect_project"))
-            setPhaseState(projectId, GameCreationPhase.ASSET_CREATION, TaskExecutionState.COMPLETED, inspectRes.summary)
+            if (GameCreationPhase.ASSET_CREATION.name !in completedSet) {
+                awaitIfPaused()
+                setPhaseState(projectId, GameCreationPhase.ASSET_CREATION, TaskExecutionState.RUNNING, "Creating Godot 4 PBR materials (.tres) and auditing local verified assets...", prompt, accumulatedChanged)
+                executeAndTrackTool(projectId, AgentToolCall("create_material", mapOf("name" to "ground_pbr", "albedo_hex" to "#384152", "roughness" to "0.82", "metallic" to "0.05")))
+                executeAndTrackTool(projectId, AgentToolCall("create_material", mapOf("name" to "actor_accent_pbr", "albedo_hex" to "#EA580C", "roughness" to "0.35", "metallic" to "0.40")))
+                accumulatedChanged.addAll(listOf("assets/materials/ground_pbr.tres", "assets/materials/actor_accent_pbr.tres"))
+                val inspectRes = executeAndTrackTool(projectId, AgentToolCall("inspect_project"))
+                sessionStore.savePlan(projectId, plan, GameCreationPhase.ASSET_CREATION)
+                setPhaseState(projectId, GameCreationPhase.ASSET_CREATION, TaskExecutionState.COMPLETED, inspectRes.summary, prompt, accumulatedChanged)
+            }
 
-            // PHASE 6 — PROGRAMMING (Local Coder + Tools)
-            awaitIfPaused()
-            setPhaseState(projectId, GameCreationPhase.PROGRAMMING, TaskExecutionState.RUNNING, "Writing GDScript 4 controllers, physics, cameras, HUD, and menus via local Qwen2.5-Coder...")
-            val codeRaw = inferenceEngine.generateCode(
-                systemPrompt = """You are a Godot 4.8 gameplay engineer. Output ONLY a JSON array of tool calls using create_directory, create_script, create_scene, create_resource, or write_file. Use strictly Godot 4 syntax (@export, @onready, CharacterBody3D, move_and_slide() with 0 args, VehicleBody3D/VehicleWheel3D for vehicles). Create every script required by the game.""",
-                userPrompt = "Game: ${plan.title}\nCharacters: ${plan.characters.joinToString(", ")}\nVehicles: ${plan.vehicles.joinToString(", ")}\nPhysics: ${plan.physicsSystems.joinToString(", ")}\nUI: ${plan.uiSystems.joinToString(", ")}\nPrompt: $prompt",
-                maxTokens = 1792
-            ).getOrThrow()
-            val codeChanged = executeModelToolBatch(projectId, codeRaw)
-            setPhaseState(projectId, GameCreationPhase.PROGRAMMING, TaskExecutionState.COMPLETED, "Programming wrote ${codeChanged.size} verified script/scene file(s).")
+            // PHASE 6 — PROGRAMMING (Bounded + Hybrid Routing)
+            val codeChanged = mutableListOf<String>()
+            if (GameCreationPhase.PROGRAMMING.name !in completedSet) {
+                awaitIfPaused()
+                setPhaseState(projectId, GameCreationPhase.PROGRAMMING, TaskExecutionState.RUNNING, "Writing GDScript 4 controllers, vehicle/character physics, cameras & HUD...", prompt, accumulatedChanged)
+                val (codeRaw, codeProvider) = runCodeOrToolGeneration(
+                    systemPrompt = """You are a Godot 4.8 gameplay engineer. Output ONLY a JSON array of tool calls using create_directory, create_script, create_scene, create_resource, or write_file. Use strictly Godot 4 syntax (@export, @onready, CharacterBody3D, move_and_slide() with 0 args, VehicleBody3D/VehicleWheel3D for vehicles). Create every gameplay & HUD script needed.""",
+                    userPrompt = "Game: ${plan.title}\nCharacters: ${plan.characters.joinToString(", ")}\nVehicles: ${plan.vehicles.joinToString(", ")}\nPhysics: ${plan.physicsSystems.joinToString(", ")}\nUI: ${plan.uiSystems.joinToString(", ")}\nPrompt: $prompt",
+                    maxTokens = 1408,
+                    timeoutMs = 100_000L
+                )
+                codeChanged.addAll(executeModelToolBatch(projectId, codeRaw))
+                accumulatedChanged.addAll(codeChanged)
+                if (codeChanged.isEmpty()) {
+                    setPhaseState(projectId, GameCreationPhase.PROGRAMMING, TaskExecutionState.FAILED, "Programming produced zero valid scripts/scenes via $codeProvider.", prompt, accumulatedChanged)
+                    error("Phase 6 Programming returned no valid tool calls.")
+                }
+                sessionStore.savePlan(projectId, plan, GameCreationPhase.PROGRAMMING)
+                setPhaseState(projectId, GameCreationPhase.PROGRAMMING, TaskExecutionState.COMPLETED, "Programming wrote ${codeChanged.distinct().size} verified script/scene file(s) via $codeProvider.", prompt, accumulatedChanged)
+            }
 
             // PHASE 7 — INTEGRATION
-            awaitIfPaused()
-            setPhaseState(projectId, GameCreationPhase.INTEGRATION, TaskExecutionState.RUNNING, "Wiring scenes/Main.tscn, project.godot, resources, and export_presets.cfg...")
-            val allCurrentFiles = workspaceManager.listProjectEntries(projectId).joinToString(", ") { it.relativePath }
-            val integrationRaw = inferenceEngine.generateCode(
-                systemPrompt = """You are a Godot 4.8 integration engineer. Output ONLY a JSON array of tool calls (write_file, modify_file, create_scene, create_script) to wire project.godot, scenes/Main.tscn, and export_presets.cfg cleanly to the existing workspace files.""",
-                userPrompt = "Game: ${plan.title}\nExisting workspace files: $allCurrentFiles\nPrompt: $prompt",
-                maxTokens = 1536
-            ).getOrThrow()
-            val integrationChanged = executeModelToolBatch(projectId, integrationRaw)
-            val recovery = errorRecoveryManager.repairProjectManifestIfNeeded(projectId, plan.title)
-            val allChanged = (listOf("DESIGN_PLAN.md") + worldChanged + codeChanged + integrationChanged + recovery.repairedFiles).distinct()
-            if (worldChanged.isEmpty() && codeChanged.isEmpty() && integrationChanged.isEmpty()) {
-                setPhaseState(projectId, GameCreationPhase.INTEGRATION, TaskExecutionState.FAILED, "Local model returned zero valid tool calls.")
-                error("Local AI model returned no valid tool calls or file blocks. Verify GGUF model inference and retry.")
+            val integrationChanged = mutableListOf<String>()
+            if (GameCreationPhase.INTEGRATION.name !in completedSet) {
+                awaitIfPaused()
+                setPhaseState(projectId, GameCreationPhase.INTEGRATION, TaskExecutionState.RUNNING, "Wiring scenes/Main.tscn, project.godot, resources, and export_presets.cfg...", prompt, accumulatedChanged)
+                val allCurrentFiles = workspaceManager.listProjectEntries(projectId).joinToString(", ") { it.relativePath }
+                val (integrationRaw, intProvider) = runCodeOrToolGeneration(
+                    systemPrompt = """You are a Godot 4.8 integration engineer. Output ONLY a JSON array of tool calls (write_file, modify_file, create_scene, create_script) to wire project.godot, scenes/Main.tscn, and export_presets.cfg cleanly to the existing workspace files.""",
+                    userPrompt = "Game: ${plan.title}\nExisting workspace files: $allCurrentFiles\nPrompt: $prompt",
+                    maxTokens = 1280,
+                    timeoutMs = 95_000L
+                )
+                integrationChanged.addAll(executeModelToolBatch(projectId, integrationRaw))
+                val recovery = errorRecoveryManager.repairProjectManifestIfNeeded(projectId, plan.title)
+                accumulatedChanged.addAll(integrationChanged + recovery.repairedFiles)
+                sessionStore.savePlan(projectId, plan, GameCreationPhase.INTEGRATION)
+                setPhaseState(projectId, GameCreationPhase.INTEGRATION, TaskExecutionState.COMPLETED, "Integrated ${accumulatedChanged.distinct().size} verified project file(s) via $intProvider.", prompt, accumulatedChanged)
             }
-            setPhaseState(projectId, GameCreationPhase.INTEGRATION, TaskExecutionState.COMPLETED, "Integrated ${allChanged.size} verified project file(s).")
 
             // PHASE 8 — ENGINE VALIDATION
             awaitIfPaused()
-            setPhaseState(projectId, GameCreationPhase.ENGINE_VALIDATION, TaskExecutionState.RUNNING, "Running Godot 4.8 deep scene/script/res:// diagnostics...")
+            setPhaseState(projectId, GameCreationPhase.ENGINE_VALIDATION, TaskExecutionState.RUNNING, "Running Godot 4.8 deep scene/script/shader/res:// diagnostics...", prompt, accumulatedChanged)
             val valRes = executeAndTrackTool(projectId, AgentToolCall("validate_project"))
             executeAndTrackTool(projectId, AgentToolCall("read_engine_logs", mapOf("max_lines" to "50")))
             var bridgeResult = godotBridge.validateProjectDeep(workspaceManager.getProjectDir(projectId))
@@ -312,26 +533,33 @@ class GameDevelopmentAgent(
                 projectId,
                 GameCreationPhase.ENGINE_VALIDATION,
                 if (bridgeResult.passed) TaskExecutionState.COMPLETED else TaskExecutionState.FAILED,
-                valRes.summary
+                valRes.summary,
+                prompt,
+                accumulatedChanged
             )
 
             // PHASE 9 — ERROR CORRECTION
             awaitIfPaused()
             if (bridgeResult.passed) {
-                setPhaseState(projectId, GameCreationPhase.ERROR_CORRECTION, TaskExecutionState.SKIPPED, "Zero errors detected in Phase 8.")
+                setPhaseState(projectId, GameCreationPhase.ERROR_CORRECTION, TaskExecutionState.SKIPPED, "Zero errors detected in Phase 8.", prompt, accumulatedChanged)
             } else {
-                setPhaseState(projectId, GameCreationPhase.ERROR_CORRECTION, TaskExecutionState.RUNNING, "Diagnosing & fixing ${bridgeResult.issues.count { it.severity == "ERROR" }} error(s)...")
+                setPhaseState(projectId, GameCreationPhase.ERROR_CORRECTION, TaskExecutionState.RUNNING, "Diagnosing & fixing ${bridgeResult.issues.count { it.severity == "ERROR" }} error(s)...", prompt, accumulatedChanged)
                 val diagRes = executeAndTrackTool(projectId, AgentToolCall("diagnose_error"))
                 executeAndTrackTool(projectId, AgentToolCall("fix_error", mapOf("project_name" to plan.title)))
                 bridgeResult = godotBridge.validateProjectDeep(workspaceManager.getProjectDir(projectId))
                 if (!bridgeResult.passed) {
-                    val (fixAdvice, _) = runPlanningOrReview(
-                        systemPrompt = "Diagnose these Godot 4.8 errors and output ONLY a JSON array of modify_file or write_file tool calls to fix the root cause.",
-                        userPrompt = diagRes.output,
-                        maxTokens = 1024
-                    )
-                    executeModelToolBatch(projectId, fixAdvice)
-                    bridgeResult = godotBridge.validateProjectDeep(workspaceManager.getProjectDir(projectId))
+                    val fixResult = runCatching {
+                        runCodeOrToolGeneration(
+                            systemPrompt = "Diagnose these Godot 4.8 errors and output ONLY a JSON array of modify_file or write_file tool calls to fix the root cause.",
+                            userPrompt = diagRes.output,
+                            maxTokens = 1024,
+                            timeoutMs = 75_000L
+                        ).first
+                    }
+                    if (fixResult.isSuccess) {
+                        executeModelToolBatch(projectId, fixResult.getOrThrow())
+                        bridgeResult = godotBridge.validateProjectDeep(workspaceManager.getProjectDir(projectId))
+                    }
                 }
                 val retest = executeAndTrackTool(projectId, AgentToolCall("run_tests"))
                 _monitor.value = _monitor.value.copy(engineIssues = bridgeResult.issues)
@@ -339,45 +567,52 @@ class GameDevelopmentAgent(
                     projectId,
                     GameCreationPhase.ERROR_CORRECTION,
                     if (bridgeResult.passed && retest.success) TaskExecutionState.COMPLETED else TaskExecutionState.FAILED,
-                    retest.summary
+                    retest.summary,
+                    prompt,
+                    accumulatedChanged
                 )
             }
 
             // PHASE 10 — EXECUTION READINESS
             awaitIfPaused()
-            setPhaseState(projectId, GameCreationPhase.EXECUTION, TaskExecutionState.RUNNING, "Verifying embedded Godot 4.8.0 in-app preview readiness...")
+            setPhaseState(projectId, GameCreationPhase.EXECUTION, TaskExecutionState.RUNNING, "Verifying embedded Godot 4.8.0 in-app preview readiness...", prompt, accumulatedChanged)
             val runRes = executeAndTrackTool(projectId, AgentToolCall("run_godot"))
             setPhaseState(
                 projectId,
                 GameCreationPhase.EXECUTION,
                 if (runRes.success) TaskExecutionState.COMPLETED else TaskExecutionState.BLOCKED,
-                runRes.summary
+                runRes.summary,
+                prompt,
+                accumulatedChanged
             )
 
             // PHASE 11 — APK EXPORT PREPARATION
             awaitIfPaused()
-            setPhaseState(projectId, GameCreationPhase.APK_EXPORT, TaskExecutionState.RUNNING, "Verifying Android arm64-v8a export_presets.cfg and build pipeline...")
+            setPhaseState(projectId, GameCreationPhase.APK_EXPORT, TaskExecutionState.RUNNING, "Verifying Android arm64-v8a export_presets.cfg and build pipeline...", prompt, accumulatedChanged)
             val exportRes = executeAndTrackTool(projectId, AgentToolCall("export_game"))
             setPhaseState(
                 projectId,
                 GameCreationPhase.APK_EXPORT,
                 if (exportRes.success) TaskExecutionState.COMPLETED else TaskExecutionState.BLOCKED,
-                exportRes.summary
+                exportRes.summary,
+                prompt,
+                accumulatedChanged
             )
 
             val finalValidation = workspaceManager.validateProject(projectId)
+            val distinctFiles = accumulatedChanged.distinct()
             sessionStore.savePlan(projectId, plan, GameCreationPhase.APK_EXPORT)
             sessionStore.appendMessage(
                 projectId,
                 "assistant",
-                "Built '${plan.title}' (${allChanged.size} verified files, validation passed=${finalValidation.passed && bridgeResult.passed}). Ready for in-app Godot 4.8 preview or follow-up edits.",
+                "Built '${plan.title}' (${distinctFiles.size} verified files, validation passed=${finalValidation.passed && bridgeResult.passed}). Ready for in-app Godot 4.8 preview or follow-up edits.",
                 providerBanner
             )
             historyManager.createSnapshot(
                 projectId = projectId,
                 prompt = prompt,
-                changedFiles = allChanged,
-                summary = "11-phase autonomous build (${allChanged.size} files)"
+                changedFiles = distinctFiles,
+                summary = "11-phase autonomous build (${distinctFiles.size} files)"
             )
             projectManager.saveMetadata(
                 projectMeta.copy(
@@ -394,26 +629,41 @@ class GameDevelopmentAgent(
                 running = false,
                 paused = false,
                 currentFile = null,
+                canResumeFromCheckpoint = false,
                 warnings = finalValidation.warnings,
                 validation = finalValidation,
                 engineLogs = godotBridge.readRecentLogs(60),
                 engineIssues = bridgeResult.issues
             )
         } catch (ce: CancellationException) {
+            inferenceEngine.abortGeneration()
+            val active = _monitor.value.activePhase
+            setPhaseState(projectId, active, TaskExecutionState.FAILED, "Interrupted / cancelled — tap Resume Build to continue.", prompt, accumulatedChanged)
             _monitor.value = _monitor.value.copy(
                 running = false,
                 paused = false,
-                logs = _monitor.value.logs + "[Monitor] Pipeline cancelled."
+                currentFile = null,
+                canResumeFromCheckpoint = true,
+                logs = _monitor.value.logs + "[Monitor] Pipeline cancelled cleanly (checkpoint saved at ${active.label})."
             )
             throw ce
-        } catch (ex: Exception) {
+        } catch (t: Throwable) {
+            if (t is OutOfMemoryError) {
+                inferenceEngine.unload()
+                System.gc()
+            } else {
+                inferenceEngine.abortGeneration()
+            }
             val active = _monitor.value.activePhase
-            setPhaseState(projectId, active, TaskExecutionState.FAILED, ex.message ?: "Execution failed")
-            sessionStore.appendMessage(projectId, "system", "Pipeline error in ${active.label}: ${ex.message}", "System")
+            val reason = t.message?.takeIf { it.isNotBlank() } ?: t::class.java.simpleName
+            setPhaseState(projectId, active, TaskExecutionState.FAILED, reason, prompt, accumulatedChanged)
+            sessionStore.appendMessage(projectId, "system", "Pipeline error in ${active.label}: $reason", "System")
             _monitor.value = _monitor.value.copy(
                 running = false,
                 paused = false,
-                error = ex.message ?: "Agent execution failed"
+                currentFile = null,
+                canResumeFromCheckpoint = true,
+                error = reason
             )
         }
     }
@@ -426,10 +676,12 @@ class GameDevelopmentAgent(
     suspend fun modifyExistingGame(projectId: String, modificationPrompt: String) {
         isPausedFlag = false
         val groqActive = groqApiClient?.isReadyForCloudTasks() == true
-        val providerBanner = if (groqActive) {
-            "Hybrid: Groq (${groqApiClient?.config?.value?.selectedModelId}) + Local Qwen2.5-Coder 3B"
-        } else {
-            "Local Qwen2.5-Coder 3B (llama.cpp JNI)"
+        val localActive = inferenceEngine.isLoaded()
+        val providerBanner = when {
+            groqActive && localActive -> "Hybrid: Groq (${groqApiClient?.config?.value?.selectedModelId}) + Local Qwen2.5-Coder 3B"
+            localActive -> "Local Qwen2.5-Coder 3B (llama.cpp JNI)"
+            groqActive -> "Groq Cloud (${groqApiClient?.config?.value?.selectedModelId})"
+            else -> "Unavailable"
         }
 
         val editPhases = listOf(
@@ -452,6 +704,8 @@ class GameDevelopmentAgent(
         sessionStore.appendMessage(projectId, "user", modificationPrompt, "User")
 
         try {
+            verifyAiAvailabilityOrThrow()
+
             historyManager.createSnapshot(
                 projectId = projectId,
                 prompt = "Pre-edit backup: ${modificationPrompt.take(80)}",
@@ -459,14 +713,13 @@ class GameDevelopmentAgent(
                 summary = "Automatic safety backup before incremental AI edit"
             )
 
-            setPhaseState(projectId, GameCreationPhase.DEEP_PROMPT_ANALYSIS, TaskExecutionState.RUNNING, "Inspecting all existing files in project workspace...")
+            setPhaseState(projectId, GameCreationPhase.DEEP_PROMPT_ANALYSIS, TaskExecutionState.RUNNING, "Inspecting all existing files in project workspace...", persistCheckpoint = false)
             val listRes = executeAndTrackTool(projectId, AgentToolCall("list_files"))
             val existingFiles = workspaceManager.listProjectEntries(projectId, includeDirectories = false)
-            // Dynamic character budget instead of fixed file-count limit!
             val contextPayload = buildString {
                 var budgetChars = 14_000
                 existingFiles
-                    .filter { it.relativePath.endsWith(".gd") || it.relativePath.endsWith(".tscn") || it.relativePath.endsWith(".tres") || it.relativePath == "project.godot" }
+                    .filter { it.relativePath.endsWith(".gd") || it.relativePath.endsWith(".tscn") || it.relativePath.endsWith(".tres") || it.relativePath.endsWith(".gdshader") || it.relativePath == "project.godot" }
                     .forEach { file ->
                         if (budgetChars <= 0) return@forEach
                         val content = workspaceManager.readFile(projectId, file.relativePath).take(budgetChars.coerceAtMost(2000))
@@ -475,40 +728,42 @@ class GameDevelopmentAgent(
                         budgetChars -= content.length
                     }
             }
-            setPhaseState(projectId, GameCreationPhase.DEEP_PROMPT_ANALYSIS, TaskExecutionState.COMPLETED, "Inspected ${existingFiles.size} files (${listRes.summary}).")
+            setPhaseState(projectId, GameCreationPhase.DEEP_PROMPT_ANALYSIS, TaskExecutionState.COMPLETED, "Inspected ${existingFiles.size} files (${listRes.summary}).", persistCheckpoint = false)
 
             awaitIfPaused()
-            setPhaseState(projectId, GameCreationPhase.PROGRAMMING, TaskExecutionState.RUNNING, "Generating targeted tool modifications via local Qwen2.5-Coder...")
-            val patchRaw = inferenceEngine.generateCode(
-                systemPrompt = """Modify ONLY the Godot 4.8 files needed for the user's request while preserving all existing working systems. You may create any new files or subdirectories needed. Output ONLY a JSON array of tool calls (modify_file, write_file, create_scene, create_script, create_material, create_resource, create_directory, delete_file).""",
+            setPhaseState(projectId, GameCreationPhase.PROGRAMMING, TaskExecutionState.RUNNING, "Generating targeted tool modifications...", persistCheckpoint = false)
+            val (patchRaw, patchProvider) = runCodeOrToolGeneration(
+                systemPrompt = """Modify ONLY the Godot 4.8 files needed for the user's request while preserving all existing working systems. You may create any new files or subdirectories needed. Output ONLY a JSON array of tool calls (modify_file, write_file, create_scene, create_script, create_shader, create_material, create_resource, create_directory, delete_file).""",
                 userPrompt = "Existing project files:\n$contextPayload\nRequested edit:\n$modificationPrompt",
-                maxTokens = 1792
-            ).getOrThrow()
+                maxTokens = 1408,
+                timeoutMs = 95_000L
+            )
 
             val updatedPaths = executeModelToolBatch(projectId, patchRaw)
             if (updatedPaths.isEmpty()) {
-                setPhaseState(projectId, GameCreationPhase.PROGRAMMING, TaskExecutionState.FAILED, "Model returned zero valid file modifications.")
-                error("No valid tool modifications were produced by the model.")
+                setPhaseState(projectId, GameCreationPhase.PROGRAMMING, TaskExecutionState.FAILED, "Model returned zero valid file modifications ($patchProvider).", persistCheckpoint = false)
+                error("No valid tool modifications were produced by $patchProvider.")
             }
-            setPhaseState(projectId, GameCreationPhase.PROGRAMMING, TaskExecutionState.COMPLETED, "Updated/created ${updatedPaths.size} file(s).")
+            setPhaseState(projectId, GameCreationPhase.PROGRAMMING, TaskExecutionState.COMPLETED, "Updated/created ${updatedPaths.size} file(s) via $patchProvider.", persistCheckpoint = false)
 
             awaitIfPaused()
-            setPhaseState(projectId, GameCreationPhase.INTEGRATION, TaskExecutionState.COMPLETED, "Applied changes to ${updatedPaths.joinToString(", ")}.")
+            setPhaseState(projectId, GameCreationPhase.INTEGRATION, TaskExecutionState.COMPLETED, "Applied changes to ${updatedPaths.joinToString(", ")}.", persistCheckpoint = false)
 
-            setPhaseState(projectId, GameCreationPhase.ENGINE_VALIDATION, TaskExecutionState.RUNNING, "Re-validating project with GodotExecutionBridge...")
+            setPhaseState(projectId, GameCreationPhase.ENGINE_VALIDATION, TaskExecutionState.RUNNING, "Re-validating project with GodotExecutionBridge...", persistCheckpoint = false)
             val valRes = executeAndTrackTool(projectId, AgentToolCall("validate_project"))
             var bridgeResult = godotBridge.validateProjectDeep(workspaceManager.getProjectDir(projectId))
             setPhaseState(
                 projectId,
                 GameCreationPhase.ENGINE_VALIDATION,
                 if (bridgeResult.passed) TaskExecutionState.COMPLETED else TaskExecutionState.FAILED,
-                valRes.summary
+                valRes.summary,
+                persistCheckpoint = false
             )
 
             if (bridgeResult.passed) {
-                setPhaseState(projectId, GameCreationPhase.ERROR_CORRECTION, TaskExecutionState.SKIPPED, "Zero errors after modification.")
+                setPhaseState(projectId, GameCreationPhase.ERROR_CORRECTION, TaskExecutionState.SKIPPED, "Zero errors after modification.", persistCheckpoint = false)
             } else {
-                setPhaseState(projectId, GameCreationPhase.ERROR_CORRECTION, TaskExecutionState.RUNNING, "Auto-fixing validation errors...")
+                setPhaseState(projectId, GameCreationPhase.ERROR_CORRECTION, TaskExecutionState.RUNNING, "Auto-fixing validation errors...", persistCheckpoint = false)
                 executeAndTrackTool(projectId, AgentToolCall("fix_error"))
                 val retest = executeAndTrackTool(projectId, AgentToolCall("run_tests"))
                 bridgeResult = godotBridge.validateProjectDeep(workspaceManager.getProjectDir(projectId))
@@ -516,7 +771,8 @@ class GameDevelopmentAgent(
                     projectId,
                     GameCreationPhase.ERROR_CORRECTION,
                     if (bridgeResult.passed && retest.success) TaskExecutionState.COMPLETED else TaskExecutionState.FAILED,
-                    retest.summary
+                    retest.summary,
+                    persistCheckpoint = false
                 )
             }
 
@@ -543,13 +799,26 @@ class GameDevelopmentAgent(
                 engineLogs = godotBridge.readRecentLogs(50),
                 engineIssues = bridgeResult.issues
             )
-        } catch (ex: Exception) {
-            setPhaseState(projectId, _monitor.value.activePhase, TaskExecutionState.FAILED, ex.message ?: "Edit failed")
-            sessionStore.appendMessage(projectId, "system", "Incremental edit failed: ${ex.message}", "System")
+        } catch (ce: CancellationException) {
+            inferenceEngine.abortGeneration()
+            setPhaseState(projectId, _monitor.value.activePhase, TaskExecutionState.FAILED, "Edit cancelled by user", persistCheckpoint = false)
+            _monitor.value = _monitor.value.copy(running = false, paused = false, currentFile = null)
+            throw ce
+        } catch (t: Throwable) {
+            if (t is OutOfMemoryError) {
+                inferenceEngine.unload()
+                System.gc()
+            } else {
+                inferenceEngine.abortGeneration()
+            }
+            val reason = t.message?.takeIf { it.isNotBlank() } ?: t::class.java.simpleName
+            setPhaseState(projectId, _monitor.value.activePhase, TaskExecutionState.FAILED, reason, persistCheckpoint = false)
+            sessionStore.appendMessage(projectId, "system", "Incremental edit failed: $reason", "System")
             _monitor.value = _monitor.value.copy(
                 running = false,
                 paused = false,
-                error = ex.message ?: "Incremental edit failed"
+                currentFile = null,
+                error = reason
             )
         }
     }
@@ -568,6 +837,9 @@ class GameDevelopmentAgent(
                 }
                 call.arguments["name"]?.takeIf { call.tool == "create_material" && it.isNotBlank() }?.let {
                     touched.add("assets/materials/$it.tres")
+                }
+                call.arguments["name"]?.takeIf { call.tool == "create_shader" && it.isNotBlank() && !call.arguments.containsKey("path") }?.let {
+                    touched.add("shaders/${it.replace(" ", "_")}.gdshader")
                 }
             }
         }

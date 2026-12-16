@@ -77,16 +77,28 @@ fun AIStudioScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+                    val badgeLabel = when {
+                        hybridActive && modelState.isReady -> "Hybrid AI Ready"
+                        hybridActive -> "Groq Cloud Ready"
+                        modelState.isReady -> "Local AI Ready"
+                        else -> modelState.lifecycleState.label
+                    }
+                    val badgeTone = when {
+                        hybridActive && modelState.isReady -> SemanticTone.SUCCESS
+                        hybridActive -> SemanticTone.INFO
+                        modelState.isReady -> SemanticTone.SUCCESS
+                        else -> SemanticTone.WARNING
+                    }
                     StatusIndicatorLabel(
-                        label = if (modelState.isReady) "AI Ready" else modelState.lifecycleState.label,
-                        tone = if (modelState.isReady) SemanticTone.SUCCESS else SemanticTone.WARNING
+                        label = badgeLabel,
+                        tone = badgeTone
                     )
                 }
 
                 if (hybridActive) {
                     Spacer(Modifier.height(8.dp))
                     StatusIndicatorLabel(
-                        label = "Groq Cloud Planning Active (${groq.selectedModelId})",
+                        label = "Groq Cloud Active (${groq.selectedModelId})",
                         tone = SemanticTone.INFO
                     )
                 }
@@ -94,7 +106,11 @@ fun AIStudioScreen(
                 if (!modelState.isReady) {
                     Spacer(Modifier.height(10.dp))
                     Text(
-                        text = "Download & verify the local Qwen2.5-Coder GGUF model in Engines once — it stays saved across restarts for offline on-device file & code generation.",
+                        text = if (hybridActive) {
+                            "Groq Cloud is active for online builds. Download Qwen2.5-Coder GGUF in Engines if you also want offline on-device generation."
+                        } else {
+                            "Download & verify the local Qwen2.5-Coder GGUF model in Engines OR verify a Groq API key in Settings before running an autonomous build."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -168,6 +184,52 @@ fun AIStudioScreen(
                     onClick = { onOpenRoute("build_console") },
                     modifier = Modifier.weight(1f)
                 )
+            }
+        }
+
+        val checkpoint = ui.activeCheckpoint
+        if (checkpoint != null && !checkpoint.isComplete && !agentMonitor.running) {
+            item {
+                StudioSurfaceCard(padding = layout.cardPadding) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Interrupted Build Checkpoint", style = MaterialTheme.typography.titleSmall)
+                        StatusIndicatorLabel(
+                            label = "${checkpoint.completedPhases.size}/11 Phases Saved",
+                            tone = SemanticTone.WARNING
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "Paused or stopped at: ${checkpoint.failedPhase ?: "Pipeline"}",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    checkpoint.lastError?.takeIf { it.isNotBlank() }?.let { err ->
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = err,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    PrimaryActionButton(
+                        text = "RESUME INTERRUPTED BUILD",
+                        icon = Icons.Rounded.PlayArrow,
+                        containerColor = StudioBlue,
+                        onClick = {
+                            viewModel.resumeAgentBuild()
+                            onOpenRoute("live_monitor")
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             }
         }
 
@@ -305,7 +367,7 @@ fun AIStudioScreen(
         item {
             SectionHeader(
                 title = "11-Phase Autonomous Pipeline",
-                subtitle = "Real per-phase execution status · 22 sandboxed tools · No file count cap"
+                subtitle = "Real per-phase execution status · 23 sandboxed tools · Checkpoint resume"
             )
         }
 

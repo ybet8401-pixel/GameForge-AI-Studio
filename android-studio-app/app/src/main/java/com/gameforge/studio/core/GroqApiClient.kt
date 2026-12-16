@@ -3,7 +3,9 @@ package com.gameforge.studio.core
 import android.content.Context
 import com.gameforge.studio.data.GroqConfig
 import com.gameforge.studio.data.GroqModelInfo
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -22,23 +24,25 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 /**
  * Real Groq Cloud API integration for Hybrid AI Architecture:
  * - Stores user's Groq API key encrypted in Android Keystore (never logged or saved to project files).
  * - Tests connection and dynamically discovers live models via GET https://api.groq.com/openai/v1/models.
- * - Verifies selected model capabilities before using Groq for prompt analysis, planning,
- *   architecture review, code review, and error diagnosis — while local Qwen2.5-Coder + tools
- *   performs real on-device file & code generation.
+ * - Verifies selected model capabilities before using Groq for planning, architecture review,
+ *   code review, and error diagnosis — alongside local Qwen2.5-Coder + AgentToolRegistry.
  */
 class GroqApiClient(context: Context) {
     private val secureStore = SecureKeyStore(context)
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val json = Json { ignoreUnknownKeys = true }
     private val client = OkHttpClient.Builder()
+        .retryOnConnectionFailure(true)
         .connectTimeout(25, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
+        .readTimeout(65, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
     private val _config = MutableStateFlow(loadPersistedConfig())
@@ -102,6 +106,11 @@ class GroqApiClient(context: Context) {
     fun isReadyForCloudTasks(): Boolean {
         val cfg = _config.value
         return cfg.enabled && cfg.apiKeyConfigured && cfg.connectionVerified && cfg.selectedModelId.isNotBlank()
+    }
+
+    fun selectedModelInfo(): GroqModelInfo? {
+        val cfg = _config.value
+        return cfg.availableModels.firstOrNull { it.id == cfg.selectedModelId }
     }
 
     /**
@@ -179,7 +188,7 @@ class GroqApiClient(context: Context) {
 
     /**
      * Executes a real chat completion request against Groq for planning, prompt analysis,
-     * architecture review, or error diagnosis using the user's selected live model.
+     * architecture review, coding/tool batches, or error diagnosis using the user's selected live model.
      */
     suspend fun chatCompletion(
         systemPrompt: String,
@@ -193,10 +202,11 @@ class GroqApiClient(context: Context) {
             return@withContext Result.failure(IllegalStateException("Groq is not configured and verified."))
         }
 
+        val clampedTokens = maxTokens.coerceIn(64, (selectedModelInfo()?.contextWindow ?: 8192).coerceAtMost(4096))
         val payload = buildJsonObject {
             put("model", cfg.selectedModelId)
             put("temperature", temperature)
-            put("max_tokens", maxTokens.coerceIn(64, 4096))
+            put("max_tokens", clampedTokens)
             put(
                 "messages",
                 buildJsonArray {
@@ -219,27 +229,43 @@ class GroqApiClient(context: Context) {
             .post(payload.toRequestBody("application/json".toMediaType()))
             .build()
 
-        runCatching {
-            client.newCall(req).execute().use { resp ->
-                val body = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    val safeErr = when (resp.code) {
-                        401, 403 -> "Groq authentication failed (HTTP ${resp.code})."
-                        429 -> "Groq rate limit exceeded (HTTP 429)."
-                        400 -> "Groq rejected request for model '${cfg.selectedModelId}' (HTTP 400)."
-                        else -> "Groq chat request failed (HTTP ${resp.code})."
+        var lastFailure: Throwable? = null
+        for (attempt in 1..3) {
+            try {
+                client.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        val safeErr = when (resp.code) {
+                            401, 403 -> "Groq authentication failed (HTTP ${resp.code})."
+                            429 -> "Groq rate limit exceeded (HTTP 429)."
+                            400 -> "Groq rejected request for model '${cfg.selectedModelId}' (HTTP 400)."
+                            else -> "Groq chat request failed (HTTP ${resp.code})."
+                        }
+                        if ((resp.code == 429 || resp.code in 500..599) && attempt < 3) {
+                            lastFailure = IllegalStateException(safeErr)
+                            return@use
+                        }
+                        return@withContext Result.failure(IllegalStateException(safeErr))
                     }
-                    error(safeErr)
+                    val root = json.parseToJsonElement(body).jsonObject
+                    val content = root["choices"]?.jsonArray
+                        ?.firstOrNull()?.jsonObject
+                        ?.get("message")?.jsonObject
+                        ?.get("content")?.jsonPrimitive?.content
+                        ?: error("Groq returned empty completion content.")
+                    return@withContext Result.success(content.trim())
                 }
-                val root = json.parseToJsonElement(body).jsonObject
-                val content = root["choices"]?.jsonArray
-                    ?.firstOrNull()?.jsonObject
-                    ?.get("message")?.jsonObject
-                    ?.get("content")?.jsonPrimitive?.content
-                    ?: error("Groq returned empty completion content.")
-                content.trim()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (io: IOException) {
+                lastFailure = io
+                if (attempt >= 3) break
+            } catch (t: Throwable) {
+                return@withContext Result.failure(t)
             }
+            delay(650L * attempt)
         }
+        Result.failure(lastFailure ?: IllegalStateException("Groq request failed after retries."))
     }
 
     companion object {

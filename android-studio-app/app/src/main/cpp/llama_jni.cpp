@@ -1,5 +1,6 @@
 #include <jni.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -15,6 +16,8 @@
 
 namespace {
 std::mutex g_mutex;
+std::atomic<bool> g_abort_requested{false};
+std::atomic<bool> g_is_generating{false};
 bool g_backend_initialized = false;
 llama_model* g_model = nullptr;
 llama_context* g_ctx = nullptr;
@@ -43,6 +46,15 @@ Java_com_gameforge_studio_core_LlamaNativeBridge_isBackendCompiled(JNIEnv*, jobj
 #endif
 }
 
+extern "C" JNIEXPORT void JNICALL
+Java_com_gameforge_studio_core_LlamaNativeBridge_nativeAbort(JNIEnv*, jobject) {
+#ifdef GAMEFORGE_HAS_LLAMA_CPP
+    if (g_is_generating.load(std::memory_order_acquire)) {
+        g_abort_requested.store(true, std::memory_order_release);
+    }
+#endif
+}
+
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_gameforge_studio_core_LlamaNativeBridge_nativeLoadModel(
     JNIEnv* env,
@@ -58,6 +70,7 @@ Java_com_gameforge_studio_core_LlamaNativeBridge_nativeLoadModel(
     std::string modelPathStr(pathChars);
     env->ReleaseStringUTFChars(modelPath, pathChars);
 
+    g_abort_requested.store(false, std::memory_order_release);
     std::lock_guard<std::mutex> lock(g_mutex);
     resetModelStateLocked();
 
@@ -119,6 +132,17 @@ Java_com_gameforge_studio_core_LlamaNativeBridge_nativeGenerate(
 ) {
 #ifdef GAMEFORGE_HAS_LLAMA_CPP
     std::lock_guard<std::mutex> lock(g_mutex);
+    struct GenerationScopeGuard {
+        GenerationScopeGuard() {
+            g_abort_requested.store(false, std::memory_order_release);
+            g_is_generating.store(true, std::memory_order_release);
+        }
+        ~GenerationScopeGuard() {
+            g_is_generating.store(false, std::memory_order_release);
+            g_abort_requested.store(false, std::memory_order_release);
+        }
+    } scopeGuard;
+
     if (!g_ctx || !g_model || !g_vocab) {
         return env->NewStringUTF("ERROR:MODEL_NOT_LOADED");
     }
@@ -168,6 +192,10 @@ Java_com_gameforge_studio_core_LlamaNativeBridge_nativeGenerate(
     llama_kv_cache_clear(g_ctx);
     const int32_t maxBatch = nBatch > 0 ? static_cast<int32_t>(nBatch) : 512;
     for (int32_t offset = 0; offset < nTokens; offset += maxBatch) {
+        if (g_abort_requested.load(std::memory_order_acquire)) {
+            llama_kv_cache_clear(g_ctx);
+            return env->NewStringUTF("ERROR:ABORTED");
+        }
         const int32_t chunk = std::min(maxBatch, nTokens - offset);
         llama_batch batch = llama_batch_get_one(tokens.data() + offset, chunk);
         if (llama_decode(g_ctx, batch) != 0) {
@@ -187,7 +215,12 @@ Java_com_gameforge_studio_core_LlamaNativeBridge_nativeGenerate(
     std::string result;
     const int limit = maxTokens > 16 ? maxTokens : 512;
     uint32_t usedTokens = static_cast<uint32_t>(nTokens);
+    bool aborted = false;
     for (int i = 0; i < limit; ++i) {
+        if (g_abort_requested.load(std::memory_order_acquire)) {
+            aborted = true;
+            break;
+        }
         llama_token nextTok = llama_sampler_sample(sampler, g_ctx, -1);
         if (llama_vocab_is_eog(g_vocab, nextTok)) break;
 
@@ -224,6 +257,10 @@ Java_com_gameforge_studio_core_LlamaNativeBridge_nativeGenerate(
     }
 
     llama_sampler_free(sampler);
+    if (aborted) {
+        llama_kv_cache_clear(g_ctx);
+        return env->NewStringUTF("ERROR:ABORTED");
+    }
     return env->NewStringUTF(result.c_str());
 #else
     (void)prompt;
@@ -235,6 +272,9 @@ Java_com_gameforge_studio_core_LlamaNativeBridge_nativeGenerate(
 extern "C" JNIEXPORT void JNICALL
 Java_com_gameforge_studio_core_LlamaNativeBridge_nativeUnload(JNIEnv*, jobject) {
 #ifdef GAMEFORGE_HAS_LLAMA_CPP
+    if (g_is_generating.load(std::memory_order_acquire)) {
+        g_abort_requested.store(true, std::memory_order_release);
+    }
     std::lock_guard<std::mutex> lock(g_mutex);
     resetModelStateLocked();
 #endif

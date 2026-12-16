@@ -2,6 +2,7 @@ package com.gameforge.studio
 
 import androidx.compose.ui.unit.dp
 import com.gameforge.studio.core.ProjectManager
+import com.gameforge.studio.core.ResumableDownloader
 import com.gameforge.studio.core.WorkspaceManager
 import com.gameforge.studio.data.FileLifecycleStatus
 import com.gameforge.studio.data.GodotEnvironmentStatus
@@ -81,5 +82,35 @@ class StudioArchitectureTest {
         assertEquals(FileLifecycleStatus.MODIFYING, ProjectFileRecord("a.gd", "MODIFYING", 0, 0).lifecycleStatus)
         assertEquals(FileLifecycleStatus.ERROR, ProjectFileRecord("a.gd", "ERROR", 0, 0).lifecycleStatus)
         assertEquals(FileLifecycleStatus.COMPLETED, ProjectFileRecord("a.gd", "COMPLETED", 12, 0).lifecycleStatus)
+    }
+
+    @Test
+    fun godotPartialCountersAndZipVerificationRejectHtmlAndTruncatedTemplates() {
+        val partialStatus = GodotEnvironmentStatus(
+            detectedVersion = "4.8-stable",
+            templatesPartialBytes = 128L * 1024L * 1024L,
+            templatesExpectedBytes = 850L * 1024L * 1024L,
+            downloadTarget = "EXPORT_TEMPLATES",
+            exportTemplatesInstalled = false,
+            error = "Software caused connection abort"
+        )
+        assertFalse("Partial templates without editor install cannot report engine ready", partialStatus.isEngineReady)
+        assertTrue(partialStatus.templatesPartialBytes > 0L)
+
+        val htmlFakeTpz = File(tempFolder.root, "fake_404.tpz").apply {
+            writeText("<html><body>GitHub rate limit exceeded</body></html>".repeat(40))
+        }
+        assertFalse(
+            "HTML error page masquerading as .tpz must fail ZIP verification",
+            ResumableDownloader.isValidZipArchive(htmlFakeTpz, minSizeBytes = 128L, minEntries = 1)
+        )
+
+        val truncatedHeaderOnly = File(tempFolder.root, "truncated.tpz").apply {
+            writeBytes(byteArrayOf(0x50, 0x4B, 0x03, 0x04) + ByteArray(2048))
+        }
+        assertFalse(
+            "Truncated ZIP without valid central directory must fail ZIP verification",
+            ResumableDownloader.isValidZipArchive(truncatedHeaderOnly, minSizeBytes = 128L, minEntries = 1)
+        )
     }
 }

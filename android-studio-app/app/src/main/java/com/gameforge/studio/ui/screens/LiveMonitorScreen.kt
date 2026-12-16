@@ -29,6 +29,13 @@ fun LiveMonitorScreen(
 ) {
     val monitor by viewModel.agentMonitor.collectAsState()
     val modelState by viewModel.modelState.collectAsState()
+    val ui by viewModel.uiState.collectAsState()
+    val groq by viewModel.groqConfig.collectAsState()
+    val hybridActive = groq.enabled && groq.connectionVerified && groq.selectedModelId.isNotBlank()
+    val canResumeCheckpoint = !monitor.running && (
+        monitor.canResumeFromCheckpoint ||
+            (ui.activeCheckpoint != null && ui.activeCheckpoint?.isComplete == false)
+        )
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -80,8 +87,18 @@ fun LiveMonitorScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     StatusIndicatorLabel(
-                        label = if (modelState.isReady) "Local AI Ready" else "AI: ${modelState.lifecycleState.label}",
-                        tone = if (modelState.isReady) SemanticTone.SUCCESS else SemanticTone.WARNING
+                        label = when {
+                            hybridActive && modelState.isReady -> "Hybrid AI Ready"
+                            hybridActive -> "Groq Cloud Ready"
+                            modelState.isReady -> "Local AI Ready"
+                            else -> "AI: ${modelState.lifecycleState.label}"
+                        },
+                        tone = when {
+                            hybridActive && modelState.isReady -> SemanticTone.SUCCESS
+                            hybridActive -> SemanticTone.INFO
+                            modelState.isReady -> SemanticTone.SUCCESS
+                            else -> SemanticTone.WARNING
+                        }
                     )
                     StatusIndicatorLabel(
                         label = "Godot 4.8.0 Embedded",
@@ -126,7 +143,15 @@ fun LiveMonitorScreen(
                             modifier = Modifier.weight(1f)
                         )
                     } else {
-                        PrimaryActionButton(
+                        if (canResumeCheckpoint) {
+                            PrimaryActionButton(
+                                text = "Resume Build",
+                                icon = Icons.Rounded.Replay,
+                                onClick = { viewModel.resumeAgentBuild() },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        SecondaryActionButton(
                             text = "Inspect Files",
                             icon = Icons.Rounded.Folder,
                             onClick = onOpenExplorer,
@@ -181,7 +206,12 @@ fun LiveMonitorScreen(
                         }
                     }
                     Spacer(Modifier.width(8.dp))
-                    StatusIndicatorLabel(label = rec.state.label, tone = tone)
+                    val timingLabel = when {
+                        rec.elapsedMs >= 1000L -> "${String.format(java.util.Locale.US, "%.1fs", rec.elapsedMs / 1000.0)} · ${rec.state.label}"
+                        rec.elapsedMs > 0L -> "${rec.elapsedMs}ms · ${rec.state.label}"
+                        else -> rec.state.label
+                    }
+                    StatusIndicatorLabel(label = timingLabel, tone = tone)
                 }
             }
         }

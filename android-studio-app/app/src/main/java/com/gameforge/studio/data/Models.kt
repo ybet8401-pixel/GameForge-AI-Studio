@@ -103,9 +103,14 @@ data class GodotEnvironmentStatus(
     val editorPackageInstalled: Boolean = false,
     val installedPackageVersion: String? = null,
     val editorApkCachedPath: String? = null,
+    val apkPartialBytes: Long = 0L,
+    val apkExpectedBytes: Long = 0L,
     val exportTemplatesInstalled: Boolean = false,
     val exportTemplatesPath: String? = null,
     val templatesVerifiedBytes: Long = 0L,
+    val templatesPartialBytes: Long = 0L,
+    val templatesExpectedBytes: Long = 0L,
+    val downloadTarget: String = "",
     val downloadProgress: Float = 0f,
     val downloadStatus: String = "Not Verified",
     val isDownloading: Boolean = false,
@@ -348,7 +353,40 @@ enum class TaskExecutionState(val label: String) {
 data class PhaseStatusRecord(
     val phase: GameCreationPhase,
     val state: TaskExecutionState = TaskExecutionState.QUEUED,
-    val detail: String = ""
+    val detail: String = "",
+    val startedAtEpochMs: Long = 0L,
+    val endedAtEpochMs: Long = 0L,
+    val attempts: Int = 0
+) {
+    val elapsedMs: Long
+        get() = if (startedAtEpochMs > 0L && endedAtEpochMs >= startedAtEpochMs) {
+            endedAtEpochMs - startedAtEpochMs
+        } else 0L
+}
+
+@Serializable
+data class PhaseCheckpointRecord(
+    val phase: String,
+    val state: String,
+    val detail: String = "",
+    val startedAtEpochMs: Long = 0L,
+    val endedAtEpochMs: Long = 0L,
+    val attempts: Int = 0,
+    val error: String? = null
+)
+
+@Serializable
+data class TaskCheckpointState(
+    val projectId: String,
+    val originalPrompt: String,
+    val mode: String = "NEW_GAME", // "NEW_GAME" | "INCREMENTAL_EDIT"
+    val completedPhases: List<String> = emptyList(),
+    val failedPhase: String? = null,
+    val lastError: String? = null,
+    val generatedFiles: List<String> = emptyList(),
+    val phaseRecords: List<PhaseCheckpointRecord> = emptyList(),
+    val isComplete: Boolean = false,
+    val updatedAtEpochMs: Long = 0L
 )
 
 @Serializable

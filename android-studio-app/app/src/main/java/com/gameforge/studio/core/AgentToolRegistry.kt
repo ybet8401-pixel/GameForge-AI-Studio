@@ -55,6 +55,7 @@ class AgentToolRegistry(
                 "create_scene" -> handleCreateScene(projectRoot, call.arguments)
                 "create_script" -> handleCreateScript(projectRoot, call.arguments)
                 "create_material" -> handleCreateMaterial(projectRoot, call.arguments)
+                "create_shader" -> handleCreateShader(projectRoot, call.arguments)
                 "create_resource" -> handleCreateResource(projectRoot, call.arguments)
                 "import_asset" -> handleImportAsset(projectRoot, call.arguments)
                 "validate_project" -> handleValidateProject(projectRoot)
@@ -158,6 +159,25 @@ class AgentToolRegistry(
             tool = "create_resource",
             success = true,
             summary = "Created Godot resource '$rel' (${saved.length()} bytes)",
+            output = "res://$rel",
+            timestampEpochMs = System.currentTimeMillis()
+        )
+    }
+
+    private fun handleCreateShader(projectRoot: File, args: Map<String, String>): AgentToolExecutionRecord {
+        val rawPath = args["path"]?.trim()?.takeIf { it.isNotBlank() }
+            ?: args["name"]?.trim()?.takeIf { it.isNotBlank() }?.let { "shaders/${it.replace(" ", "_")}.gdshader" }
+            ?: error("Missing required tool argument 'path' or 'name'.")
+        val rel = if (rawPath.endsWith(".gdshader", ignoreCase = true)) rawPath else "$rawPath.gdshader"
+        val content = requireArg(args, "content")
+        require(SHADER_TYPE_REGEX.containsMatchIn(content)) {
+            "Shader '$rel' must declare a valid Godot 4 shader_type (spatial, canvas_item, particles, sky, or fog)."
+        }
+        val saved = writeSandboxed(projectRoot, rel, content, FileLifecycleStatus.CREATING)
+        return AgentToolExecutionRecord(
+            tool = "create_shader",
+            success = true,
+            summary = "Created Godot 4 shader '$rel' (${saved.length()} bytes)",
             output = "res://$rel",
             timestampEpochMs = System.currentTimeMillis()
         )
@@ -498,42 +518,114 @@ class AgentToolRegistry(
     }
 
     fun parseToolCalls(rawModelOutput: String): List<AgentToolCall> {
-        val start = rawModelOutput.indexOf('[')
-        val end = rawModelOutput.lastIndexOf(']')
-        if (start == -1 || end <= start) return emptyList()
+        val cleaned = stripMarkdownCodeFences(rawModelOutput).trim()
+        if (cleaned.isBlank()) return emptyList()
 
-        val arr = runCatching {
-            json.parseToJsonElement(rawModelOutput.substring(start, end + 1)).jsonArray
-        }.getOrNull() ?: return emptyList()
+        // 1. Fast path: complete JSON array
+        val start = cleaned.indexOf('[')
+        val end = cleaned.lastIndexOf(']')
+        if (start != -1 && end > start) {
+            val arr = runCatching {
+                json.parseToJsonElement(cleaned.substring(start, end + 1)).jsonArray
+            }.getOrNull()
+            if (arr != null) {
+                val parsed = arr.mapNotNull { elem ->
+                    runCatching { elem.jsonObject }.getOrNull()?.let { parseToolObject(it) }
+                }
+                if (parsed.isNotEmpty()) return parsed
+            }
+        }
 
-        val calls = mutableListOf<AgentToolCall>()
-        for (elem in arr) {
-            val obj = runCatching { elem.jsonObject }.getOrNull() ?: continue
-            val toolName = obj["tool"]?.jsonPrimitive?.content?.trim()
-            if (!toolName.isNullOrBlank()) {
-                val argsObj: JsonObject? = runCatching { obj["arguments"]?.jsonObject }.getOrNull()
-                val argsMap = buildMap {
-                    argsObj?.forEach { (k, v) ->
-                        val strVal = if (v is JsonPrimitive) v.content else v.toString()
-                        put(k, strVal)
+        // 2. Resilient recovery path: extract every complete balanced JSON object even if output was truncated before ']'
+        val recovered = mutableListOf<AgentToolCall>()
+        for (objText in extractBalancedJsonObjects(cleaned)) {
+            val obj = runCatching { json.parseToJsonElement(objText).jsonObject }.getOrNull() ?: continue
+            parseToolObject(obj)?.let { recovered.add(it) }
+        }
+        return recovered
+    }
+
+    private fun parseToolObject(obj: JsonObject): AgentToolCall? {
+        val toolName = (obj["tool"] ?: obj["name"] ?: obj["function"])
+            ?.let { runCatching { it.jsonPrimitive.content.trim() }.getOrNull() }
+        if (!toolName.isNullOrBlank()) {
+            val argsObj: JsonObject? = runCatching {
+                (obj["arguments"] ?: obj["args"] ?: obj["params"])?.jsonObject
+            }.getOrNull()
+            val argsMap = buildMap {
+                argsObj?.forEach { (k, v) ->
+                    val strVal = if (v is JsonPrimitive) v.content else v.toString()
+                    put(k, strVal)
+                }
+                // Also support flat tool objects where path/content sit beside "tool"
+                if (argsObj == null) {
+                    obj.forEach { (k, v) ->
+                        if (k !in setOf("tool", "name", "function")) {
+                            val strVal = if (v is JsonPrimitive) v.content else v.toString()
+                            put(k, strVal)
+                        }
                     }
                 }
-                calls.add(AgentToolCall(tool = toolName, arguments = argsMap))
-            } else {
-                val path = obj["path"]?.jsonPrimitive?.content?.trim()
-                val content = obj["content"]?.jsonPrimitive?.content
-                if (!path.isNullOrBlank() && content != null) {
-                    val inferredTool = when {
-                        path.endsWith(".tscn", true) -> "create_scene"
-                        path.endsWith(".tres", true) -> "create_resource"
-                        path.endsWith(".gd", true) || path.endsWith(".cs", true) || path.endsWith(".gdshader", true) -> "create_script"
-                        else -> "write_file"
+            }
+            return AgentToolCall(tool = toolName, arguments = argsMap)
+        }
+        val path = obj["path"]?.let { runCatching { it.jsonPrimitive.content.trim() }.getOrNull() }
+        val content = obj["content"]?.let { runCatching { it.jsonPrimitive.content }.getOrNull() }
+        if (!path.isNullOrBlank() && content != null) {
+            val inferredTool = when {
+                path.endsWith(".tscn", true) -> "create_scene"
+                path.endsWith(".tres", true) -> "create_resource"
+                path.endsWith(".gdshader", true) -> "create_shader"
+                path.endsWith(".gd", true) || path.endsWith(".cs", true) -> "create_script"
+                else -> "write_file"
+            }
+            return AgentToolCall(tool = inferredTool, arguments = mapOf("path" to path, "content" to content))
+        }
+        return null
+    }
+
+    private fun stripMarkdownCodeFences(raw: String): String {
+        val fenceRegex = Regex("""^```(?:json)?\s*\n?|```\s*$""", setOf(RegexOption.MULTILINE, RegexOption.IGNORE_CASE))
+        return fenceRegex.replace(raw, "")
+    }
+
+    private fun extractBalancedJsonObjects(text: String): List<String> {
+        val results = mutableListOf<String>()
+        var depth = 0
+        var objStart = -1
+        var inString = false
+        var escaped = false
+
+        for (i in text.indices) {
+            val ch = text[i]
+            if (inString) {
+                if (escaped) {
+                    escaped = false
+                } else if (ch == '\\') {
+                    escaped = true
+                } else if (ch == '"') {
+                    inString = false
+                }
+                continue
+            }
+            when (ch) {
+                '"' -> inString = true
+                '{' -> {
+                    if (depth == 0) objStart = i
+                    depth++
+                }
+                '}' -> {
+                    if (depth > 0) {
+                        depth--
+                        if (depth == 0 && objStart >= 0) {
+                            results.add(text.substring(objStart, i + 1))
+                            objStart = -1
+                        }
                     }
-                    calls.add(AgentToolCall(tool = inferredTool, arguments = mapOf("path" to path, "content" to content)))
                 }
             }
         }
-        return calls
+        return results
     }
 
     private fun writeSandboxed(projectRoot: File, rawPath: String, content: String, initialStatus: FileLifecycleStatus): File {
@@ -738,6 +830,8 @@ class AgentToolRegistry(
             return out.toString()
         }
 
+        private val SHADER_TYPE_REGEX = Regex("""\bshader_type\s+(spatial|canvas_item|particles|sky|fog)\s*;""")
+
         val ALLOWED_TOOLS: Set<String> = setOf(
             "create_project",
             "create_directory",
@@ -753,6 +847,7 @@ class AgentToolRegistry(
             "create_scene",
             "create_script",
             "create_material",
+            "create_shader",
             "create_resource",
             "import_asset",
             "validate_project",

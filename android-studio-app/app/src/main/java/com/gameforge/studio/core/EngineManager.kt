@@ -33,7 +33,12 @@ class EngineManager(
         discoveryService.discoverLatestEngines()
             .onSuccess { list ->
                 val godotRelease = list.firstOrNull { it.type == EngineType.GODOT }
-                val localStatus = godotManager.refreshLocalInstallationStatus(godotRelease?.stableVersion)
+                val apkExpected = ((godotRelease?.downloadSizeBytes ?: 0L) - (godotRelease?.exportTemplatesSizeBytes ?: 0L)).coerceAtLeast(0L)
+                val localStatus = godotManager.refreshLocalInstallationStatus(
+                    latestReleaseVersion = godotRelease?.stableVersion,
+                    apkExpectedBytes = apkExpected,
+                    templatesExpectedBytes = godotRelease?.exportTemplatesSizeBytes ?: 0L
+                )
                 _engines.value = list.map { info ->
                     if (info.type == EngineType.GODOT) {
                         val realStatus = when {

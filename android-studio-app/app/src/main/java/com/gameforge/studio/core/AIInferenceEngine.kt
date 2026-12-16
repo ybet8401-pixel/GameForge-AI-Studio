@@ -20,6 +20,7 @@ class AIInferenceEngine(
     val loaded: StateFlow<Boolean> = _loaded.asStateFlow()
 
     val runtimeState: StateFlow<com.gameforge.studio.data.ModelRuntimeState> = nativeEngine.runtimeState
+    val isGenerating: StateFlow<Boolean> = nativeEngine.isGenerating
 
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
@@ -27,6 +28,10 @@ class AIInferenceEngine(
     fun isLoaded(): Boolean = nativeEngine.isLoaded()
 
     fun isNativeBackendAvailable(): Boolean = LlamaNativeBridge.isLibraryAvailable()
+
+    fun abortGeneration() {
+        nativeEngine.abortGeneration()
+    }
 
     suspend fun loadAndVerify(modelFile: File): InferenceVerificationResult = withContext(Dispatchers.IO) {
         val health = deviceCompatibilityManager.inspectDevice()
@@ -44,7 +49,8 @@ class AIInferenceEngine(
     suspend fun generateCode(
         systemPrompt: String,
         userPrompt: String,
-        maxTokens: Int = 1024
+        maxTokens: Int = 1024,
+        timeoutMs: Long = LlamaInferenceEngine.DEFAULT_INFERENCE_TIMEOUT_MS
     ): Result<String> = withContext(Dispatchers.IO) {
         val health = deviceCompatibilityManager.inspectDevice()
         if (health.memoryPressure == "Critical") {
@@ -53,7 +59,7 @@ class AIInferenceEngine(
             )
         }
         val safeMaxTokens = if (health.memoryPressure == "Moderate") maxTokens.coerceAtMost(768) else maxTokens
-        nativeEngine.generateCode(systemPrompt, userPrompt, safeMaxTokens)
+        nativeEngine.generateCode(systemPrompt, userPrompt, safeMaxTokens, timeoutMs)
     }
 
     fun unload() {

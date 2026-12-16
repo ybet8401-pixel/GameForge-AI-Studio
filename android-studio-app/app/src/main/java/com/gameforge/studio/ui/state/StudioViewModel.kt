@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
@@ -24,6 +25,7 @@ data class StudioUiState(
     val snapshots: List<ProjectVersionSnapshot> = emptyList(),
     val conversationMessages: List<ConversationMessage> = emptyList(),
     val savedPlan: PersistedProjectPlan? = null,
+    val activeCheckpoint: TaskCheckpointState? = null,
     val deviceHealth: DeviceHealthReport? = null,
     val usedStorageMb: Long = 0L,
     val gitHubConfig: GitHubActionsConfig = GitHubActionsConfig(),
@@ -43,9 +45,10 @@ data class StudioUiState(
 
 /**
  * Central StateFlow coordinator wiring all modular GAMEFORGE AI STUDIO managers cleanly:
- * - Persistent ModelRepository (DataStore + filesDir/models/ + SHA-256/GGUF verification)
- * - Hybrid Groq Cloud API + Local Qwen2.5-Coder 3B + 22 sandboxed tools
- * - Isolated per-game persistent workspaces (conversation_history.json, project_plan.json)
+ * - Offloads workspace, validation, and model I/O onto Dispatchers.IO (never stalling UI thread)
+ * - Persistent ModelRepository (DataStore + filesDir/models/ + SHA-256/GGUF + resumable Range download)
+ * - Hybrid Groq Cloud API + Local Qwen2.5-Coder 3B + 23 sandboxed tools + Checkpoint Resume
+ * - Isolated per-game persistent workspaces (conversation_history.json, project_plan.json, task_checkpoint.json)
  * - In-app embedded Godot 4.8.0 preview runtime (GodotRuntimePreviewActivity)
  */
 class StudioViewModel(appContext: Context) {
@@ -144,111 +147,153 @@ class StudioViewModel(appContext: Context) {
     }
 
     fun initializeWorkspace() {
-        val defaultProject = projectManager.ensureDefaultProjectExists()
-        refreshAllState(preferredProjectId = defaultProject.id)
         scope.launch {
-            // Immediately restore persisted local GGUF model state BEFORE network refresh
+            val defaultProject = withContext(Dispatchers.IO) {
+                projectManager.ensureDefaultProjectExists()
+            }
+            refreshAllStateSuspend(preferredProjectId = defaultProject.id)
+            // Restore persisted local GGUF model & Godot template status immediately before network refresh
             aiModelManager.refreshMetadataAndLocalStatus()
+            withContext(Dispatchers.IO) { godotManager.refreshLocalInstallationStatus() }
             engineManager.refreshEngines()
-            refreshDeviceAndStorage()
+            refreshDeviceAndStorageSuspend()
         }
     }
 
     fun refreshDeviceAndStorage() {
-        val health = deviceCompatibilityManager.inspectDevice()
-        val usedMb = workspaceManager.computeWorkspaceUsedBytes() / (1024L * 1024L)
-        godotManager.refreshLocalInstallationStatus()
+        scope.launch { refreshDeviceAndStorageSuspend() }
+    }
+
+    private suspend fun refreshDeviceAndStorageSuspend() {
+        val (health, usedMb, gh) = withContext(Dispatchers.IO) {
+            val h = deviceCompatibilityManager.inspectDevice()
+            val u = workspaceManager.computeWorkspaceUsedBytes() / (1024L * 1024L)
+            val releaseVer = godotStatus.value.detectedVersion.takeIf { it != "Not Resolved" }
+            godotManager.refreshLocalInstallationStatus(latestReleaseVersion = releaseVer)
+            Triple(h, u, gitHubActionsManager.loadConfig())
+        }
         _uiState.value = _uiState.value.copy(
             deviceHealth = health,
             usedStorageMb = usedMb,
-            gitHubConfig = gitHubActionsManager.loadConfig()
+            gitHubConfig = gh
         )
     }
 
     fun refreshAllState(preferredProjectId: String? = null) {
-        val projects = projectManager.listProjects()
-        val targetId = preferredProjectId
-            ?: _uiState.value.activeProject?.id?.takeIf { id -> projects.any { it.id == id } }
-            ?: projects.firstOrNull()?.id
+        scope.launch { refreshAllStateSuspend(preferredProjectId) }
+    }
 
-        val active = targetId?.let { id -> projects.firstOrNull { it.id == id } }
-        val files = if (active != null) workspaceManager.listProjectEntries(active.id, includeDirectories = true) else emptyList()
-        val validation = if (active != null) workspaceManager.validateProject(active.id) else null
-        val snapshots = if (active != null) historyManager.listSnapshots(active.id) else emptyList()
-        val conversation = if (active != null) projectSessionStore.loadConversation(active.id) else emptyList()
-        val savedPlan = if (active != null) projectSessionStore.loadPlan(active.id) else null
-        if (active != null) previewManager.inspectProjectForPreview(active.id)
+    private suspend fun refreshAllStateSuspend(preferredProjectId: String? = null) {
+        val currentActiveId = _uiState.value.activeProject?.id
+        val loaded = withContext(Dispatchers.IO) {
+            val projects = projectManager.listProjects()
+            val targetId = preferredProjectId
+                ?: currentActiveId?.takeIf { id -> projects.any { it.id == id } }
+                ?: projects.firstOrNull()?.id
 
+            val active = targetId?.let { id -> projects.firstOrNull { it.id == id } }
+            val files = if (active != null) workspaceManager.listProjectEntries(active.id, includeDirectories = true) else emptyList()
+            val validation = if (active != null) workspaceManager.validateProject(active.id) else null
+            val snapshots = if (active != null) historyManager.listSnapshots(active.id) else emptyList()
+            val conversation = if (active != null) projectSessionStore.loadConversation(active.id) else emptyList()
+            val savedPlan = if (active != null) projectSessionStore.loadPlan(active.id) else null
+            val checkpoint = if (active != null) projectSessionStore.loadCheckpoint(active.id) else null
+            if (active != null) previewManager.inspectProjectForPreview(active.id)
+            listOf(projects, active, files, validation, snapshots, conversation, savedPlan, checkpoint)
+        }
+        @Suppress("UNCHECKED_CAST")
         _uiState.value = _uiState.value.copy(
-            projects = projects,
-            activeProject = active,
-            activeFiles = files,
-            activeValidation = validation,
-            snapshots = snapshots,
-            conversationMessages = conversation,
-            savedPlan = savedPlan
+            projects = loaded[0] as List<GameProjectMetadata>,
+            activeProject = loaded[1] as GameProjectMetadata?,
+            activeFiles = loaded[2] as List<ProjectFileRecord>,
+            activeValidation = loaded[3] as ValidationReport?,
+            snapshots = loaded[4] as List<ProjectVersionSnapshot>,
+            conversationMessages = loaded[5] as List<ConversationMessage>,
+            savedPlan = loaded[6] as PersistedProjectPlan?,
+            activeCheckpoint = loaded[7] as TaskCheckpointState?
         )
-        refreshDeviceAndStorage()
+        refreshDeviceAndStorageSuspend()
     }
 
     fun selectProject(projectId: String) {
-        refreshAllState(preferredProjectId = projectId)
-        val firstFile = _uiState.value.activeFiles.firstOrNull { !it.isDirectory }
-        if (firstFile != null) {
-            openFileInEditor(firstFile.relativePath)
-        } else {
-            _uiState.value = _uiState.value.copy(selectedEditorPath = "", editorContent = "", editorDirty = false)
+        scope.launch {
+            refreshAllStateSuspend(preferredProjectId = projectId)
+            val firstFile = _uiState.value.activeFiles.firstOrNull { !it.isDirectory }
+            if (firstFile != null) {
+                openFileInEditor(firstFile.relativePath)
+            } else {
+                _uiState.value = _uiState.value.copy(selectedEditorPath = "", editorContent = "", editorDirty = false)
+            }
+            recordActivity("Opened project", projectId, "Project")
         }
-        recordActivity("Opened project", projectId, "Project")
     }
 
     fun createNewProject(name: String, genre: String, description: String) {
         val godotVer = godotStatus.value.detectedVersion.takeIf { it != "Not Resolved" } ?: "4.8-stable"
-        projectManager.createProject(
-            displayName = name,
-            genre = genre,
-            description = description,
-            engineVersion = godotVer
-        ).onSuccess { created ->
-            refreshAllState(preferredProjectId = created.id)
-            openFileInEditor("project.godot")
-            recordActivity("Created project", "${created.name} (project.godot verified)", "Project")
-            _uiState.value = _uiState.value.copy(bannerMessage = "Created isolated workspace GAMEFORGE_PROJECTS/${created.id}")
-        }.onFailure { err ->
-            _uiState.value = _uiState.value.copy(bannerMessage = "Failed to create project: ${err.message}")
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                projectManager.createProject(
+                    displayName = name,
+                    genre = genre,
+                    description = description,
+                    engineVersion = godotVer
+                )
+            }
+            res.onSuccess { created ->
+                refreshAllStateSuspend(preferredProjectId = created.id)
+                openFileInEditor("project.godot")
+                recordActivity("Created project", "${created.name} (project.godot verified)", "Project")
+                _uiState.value = _uiState.value.copy(bannerMessage = "Created isolated workspace GAMEFORGE_PROJECTS/${created.id}")
+            }.onFailure { err ->
+                _uiState.value = _uiState.value.copy(bannerMessage = "Failed to create project: ${err.message}")
+            }
         }
     }
 
     fun deleteProject(projectId: String) {
-        if (projectManager.deleteProject(projectId)) {
-            if (projectManager.listProjects().isEmpty()) {
-                projectManager.ensureDefaultProjectExists()
+        scope.launch {
+            val deleted = withContext(Dispatchers.IO) {
+                val ok = projectManager.deleteProject(projectId)
+                if (ok && projectManager.listProjects().isEmpty()) {
+                    projectManager.ensureDefaultProjectExists()
+                }
+                ok
             }
-            refreshAllState()
-            recordActivity("Deleted project", projectId, "Project")
+            if (deleted) {
+                refreshAllStateSuspend()
+                recordActivity("Deleted project", projectId, "Project")
+            }
         }
     }
 
     fun repairActiveProjectManifest() {
         val active = _uiState.value.activeProject ?: return
-        val res = errorRecoveryManager.repairProjectManifestIfNeeded(active.id, active.name)
-        refreshAllState(active.id)
-        recordActivity("Manifest check", res.message, "System")
-        _uiState.value = _uiState.value.copy(bannerMessage = res.message)
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                errorRecoveryManager.repairProjectManifestIfNeeded(active.id, active.name)
+            }
+            refreshAllStateSuspend(active.id)
+            recordActivity("Manifest check", res.message, "System")
+            _uiState.value = _uiState.value.copy(bannerMessage = res.message)
+        }
     }
 
     fun openFileInEditor(relativePath: String) {
         val active = _uiState.value.activeProject ?: return
-        val content = workspaceManager.readFile(active.id, relativePath)
-        editorUndoStack.clear()
-        editorRedoStack.clear()
-        _uiState.value = _uiState.value.copy(
-            selectedEditorPath = relativePath,
-            editorContent = content,
-            editorDirty = false,
-            editorCanUndo = false,
-            editorCanRedo = false
-        )
+        scope.launch {
+            val content = withContext(Dispatchers.IO) {
+                workspaceManager.readFile(active.id, relativePath)
+            }
+            editorUndoStack.clear()
+            editorRedoStack.clear()
+            _uiState.value = _uiState.value.copy(
+                selectedEditorPath = relativePath,
+                editorContent = content,
+                editorDirty = false,
+                editorCanUndo = false,
+                editorCanRedo = false
+            )
+        }
     }
 
     fun updateEditorContent(newContent: String) {
@@ -294,61 +339,80 @@ class StudioViewModel(appContext: Context) {
 
     fun importAssetUri(uri: Uri, displayName: String) {
         val active = _uiState.value.activeProject ?: return
-        assetManager.importAssetFromUri(appContextRef, active.id, uri, displayName)
-            .onSuccess { record ->
-                refreshAllState(active.id)
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                assetManager.importAssetFromUri(appContextRef, active.id, uri, displayName)
+            }
+            res.onSuccess { record ->
+                refreshAllStateSuspend(active.id)
                 recordActivity("Imported asset", "${record.relativePath} (${record.format})", "Project")
                 _uiState.value = _uiState.value.copy(bannerMessage = "Verified & imported ${record.relativePath}")
-            }
-            .onFailure { err ->
+            }.onFailure { err ->
                 _uiState.value = _uiState.value.copy(bannerMessage = "Asset import rejected: ${err.message}")
             }
+        }
     }
 
     fun saveEditorFile() {
         val active = _uiState.value.activeProject ?: return
         val path = _uiState.value.selectedEditorPath
         if (path.isBlank()) return
-        workspaceManager.writeFile(active.id, path, _uiState.value.editorContent)
-        historyManager.createSnapshot(active.id, "Manual CodeEditor save: $path", listOf(path), "Edited $path")
-        _uiState.value = _uiState.value.copy(editorDirty = false, bannerMessage = "Saved $path")
-        refreshAllState(active.id)
-        recordActivity("Saved file", path, "Project")
+        val contentToWrite = _uiState.value.editorContent
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                workspaceManager.writeFile(active.id, path, contentToWrite)
+                historyManager.createSnapshot(active.id, "Manual CodeEditor save: $path", listOf(path), "Edited $path")
+            }
+            _uiState.value = _uiState.value.copy(editorDirty = false, bannerMessage = "Saved $path")
+            refreshAllStateSuspend(active.id)
+            recordActivity("Saved file", path, "Project")
+        }
     }
 
     fun createFolderInActiveProject(folderPath: String) {
         val active = _uiState.value.activeProject ?: return
-        if (workspaceManager.createFolder(active.id, folderPath)) {
-            refreshAllState(active.id)
-            recordActivity("Created folder", folderPath, "Project")
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) { workspaceManager.createFolder(active.id, folderPath) }
+            if (ok) {
+                refreshAllStateSuspend(active.id)
+                recordActivity("Created folder", folderPath, "Project")
+            }
         }
     }
 
     fun createFileInActiveProject(filePath: String, initialContent: String = "") {
         val active = _uiState.value.activeProject ?: return
-        workspaceManager.writeFile(active.id, filePath, initialContent)
-        refreshAllState(active.id)
-        openFileInEditor(filePath)
-        recordActivity("Created file", filePath, "Project")
+        scope.launch {
+            withContext(Dispatchers.IO) { workspaceManager.writeFile(active.id, filePath, initialContent) }
+            refreshAllStateSuspend(active.id)
+            openFileInEditor(filePath)
+            recordActivity("Created file", filePath, "Project")
+        }
     }
 
     fun renameEntryInActiveProject(oldPath: String, newPath: String) {
         val active = _uiState.value.activeProject ?: return
-        if (workspaceManager.renameEntry(active.id, oldPath, newPath)) {
-            refreshAllState(active.id)
-            if (_uiState.value.selectedEditorPath == oldPath) {
-                openFileInEditor(newPath)
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) { workspaceManager.renameEntry(active.id, oldPath, newPath) }
+            if (ok) {
+                refreshAllStateSuspend(active.id)
+                if (_uiState.value.selectedEditorPath == oldPath) {
+                    openFileInEditor(newPath)
+                }
+                recordActivity("Renamed file", "$oldPath -> $newPath", "Project")
             }
-            recordActivity("Renamed file", "$oldPath -> $newPath", "Project")
         }
     }
 
     fun rollbackToVersion(versionId: String) {
         val active = _uiState.value.activeProject ?: return
-        if (historyManager.rollbackToSnapshot(active.id, versionId)) {
-            refreshAllState(active.id)
-            recordActivity("Rolled back version", versionId, "Project")
-            _uiState.value = _uiState.value.copy(bannerMessage = "Restored project snapshot $versionId")
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) { historyManager.rollbackToSnapshot(active.id, versionId) }
+            if (ok) {
+                refreshAllStateSuspend(active.id)
+                recordActivity("Rolled back version", versionId, "Project")
+                _uiState.value = _uiState.value.copy(bannerMessage = "Restored project snapshot $versionId")
+            }
         }
     }
 
@@ -367,7 +431,7 @@ class StudioViewModel(appContext: Context) {
     fun deleteLocalAiModel() {
         scope.launch {
             aiModelManager.deleteLocalModel()
-            refreshDeviceAndStorage()
+            refreshDeviceAndStorageSuspend()
             recordActivity("Deleted local model", modelSpec.value.filename, "AI")
             _uiState.value = _uiState.value.copy(bannerMessage = "Local GGUF model deleted from permanent storage.")
         }
@@ -425,19 +489,27 @@ class StudioViewModel(appContext: Context) {
         _uiState.value = _uiState.value.copy(bannerMessage = "Groq API key permanently removed.")
     }
 
-    // ---- Godot Engine Management ----
+    // ---- Godot Engine Management (Resumable Downloads + Release Refresh) ----
 
     fun refreshEngines() {
         scope.launch { engineManager.refreshEngines() }
     }
 
     fun downloadGodotEditor() {
-        val info = engineManager.getGodotInfo() ?: return
         scope.launch {
+            var info = engineManager.getGodotInfo()
+            if (info == null) {
+                engineManager.refreshEngines()
+                info = engineManager.getGodotInfo()
+            }
+            if (info == null) {
+                _uiState.value = _uiState.value.copy(bannerMessage = enginesError.value ?: "Unable to resolve Godot release URL from GitHub Releases API.")
+                return@launch
+            }
             godotManager.downloadGodotAndroidEditor(info)
                 .onSuccess { apk ->
                     recordActivity("Downloaded Godot APK", apk.name, "Engine")
-                    _uiState.value = _uiState.value.copy(bannerMessage = "Godot APK verified. Tap 'Install Godot APK' to finish installation.")
+                    _uiState.value = _uiState.value.copy(bannerMessage = "Godot APK verified. Tap 'Install Editor APK' to finish installation.")
                     engineManager.refreshEngines()
                 }
                 .onFailure { err ->
@@ -447,13 +519,21 @@ class StudioViewModel(appContext: Context) {
     }
 
     fun downloadGodotTemplates() {
-        val info = engineManager.getGodotInfo() ?: return
         scope.launch {
+            var info = engineManager.getGodotInfo()
+            if (info == null) {
+                engineManager.refreshEngines()
+                info = engineManager.getGodotInfo()
+            }
+            if (info == null) {
+                _uiState.value = _uiState.value.copy(bannerMessage = enginesError.value ?: "Unable to resolve Export Templates URL from GitHub Releases API.")
+                return@launch
+            }
             godotManager.downloadExportTemplates(info)
                 .onSuccess { tpl ->
                     recordActivity("Verified Export Templates", tpl.name, "Engine")
                     _uiState.value = _uiState.value.copy(bannerMessage = "Export Templates verified on device.")
-                    refreshDeviceAndStorage()
+                    refreshDeviceAndStorageSuspend()
                 }
                 .onFailure { err ->
                     _uiState.value = _uiState.value.copy(bannerMessage = "Templates download error: ${err.message}")
@@ -467,59 +547,67 @@ class StudioViewModel(appContext: Context) {
             .onFailure { err -> _uiState.value = _uiState.value.copy(bannerMessage = err.message) }
     }
 
-    // ---- Autonomous AI Game Development (Isolated Workspaces vs In-Place Edit) ----
+    // ---- Autonomous AI Game Development (Isolated Workspaces, Checkpoints, In-Place Edit) ----
 
-    /**
-     * Creates a brand-new isolated project workspace for each new game so games never collide,
-     * switches activeProject to it, and executes the full 11-phase agent pipeline.
-     */
     fun runAiNewGameInFreshWorkspace(prompt: String) {
         val trimmed = prompt.trim()
         if (trimmed.isEmpty()) return
-        val label = deriveWorkspaceTitle(trimmed)
-        val godotVer = godotStatus.value.detectedVersion.takeIf { it != "Not Resolved" } ?: "4.8-stable"
-        val createdResult = projectManager.createProject(
-            displayName = label,
-            genre = "AI Generated 3D/2D Game",
-            description = trimmed.take(240),
-            engineVersion = godotVer
-        )
-        val targetProject = createdResult.getOrElse { err ->
-            _uiState.value = _uiState.value.copy(bannerMessage = "Could not create isolated workspace: ${err.message}")
-            return
-        }
-        refreshAllState(preferredProjectId = targetProject.id)
-        activeAgentJob?.cancel()
-        activeAgentJob = scope.launch {
-            recordActivity("New Isolated AI Game", "${targetProject.name} (${targetProject.id})", "AI")
-            gameDevelopmentAgent.generateGameFromPrompt(targetProject.id, trimmed)
-            refreshAllState(targetProject.id)
+        scope.launch {
+            val label = deriveWorkspaceTitle(trimmed)
+            val godotVer = godotStatus.value.detectedVersion.takeIf { it != "Not Resolved" } ?: "4.8-stable"
+            val createdResult = withContext(Dispatchers.IO) {
+                projectManager.createProject(
+                    displayName = label,
+                    genre = "AI Generated 3D/2D Game",
+                    description = trimmed.take(240),
+                    engineVersion = godotVer
+                )
+            }
+            val targetProject = createdResult.getOrElse { err ->
+                _uiState.value = _uiState.value.copy(bannerMessage = "Could not create isolated workspace: ${err.message}")
+                return@launch
+            }
+            refreshAllStateSuspend(preferredProjectId = targetProject.id)
+            gameDevelopmentAgent.abortRunningInference()
+            activeAgentJob?.cancel()
+            activeAgentJob = scope.launch(Dispatchers.IO) {
+                recordActivity("New Isolated AI Game", "${targetProject.name} (${targetProject.id})", "AI")
+                gameDevelopmentAgent.generateGameFromPrompt(targetProject.id, trimmed)
+                refreshAllStateSuspend(targetProject.id)
+            }
         }
     }
 
-    /**
-     * Generates/rebuilds inside the currently selected project workspace.
-     */
     fun runAiGameGeneration(prompt: String) {
         val active = _uiState.value.activeProject ?: return
+        gameDevelopmentAgent.abortRunningInference()
         activeAgentJob?.cancel()
-        activeAgentJob = scope.launch {
+        activeAgentJob = scope.launch(Dispatchers.IO) {
             recordActivity("AI Game Generation", prompt.take(64), "AI")
             gameDevelopmentAgent.generateGameFromPrompt(active.id, prompt)
-            refreshAllState(active.id)
+            refreshAllStateSuspend(active.id)
         }
     }
 
-    /**
-     * Modifies ONLY the currently active project in-place, preserving all existing files & history.
-     */
+    fun resumeAgentBuild() {
+        val active = _uiState.value.activeProject ?: return
+        gameDevelopmentAgent.abortRunningInference()
+        activeAgentJob?.cancel()
+        activeAgentJob = scope.launch(Dispatchers.IO) {
+            recordActivity("Resume Interrupted Build", active.name, "AI")
+            gameDevelopmentAgent.resumeInterruptedBuild(active.id)
+            refreshAllStateSuspend(active.id)
+        }
+    }
+
     fun runAiIncrementalEdit(modificationPrompt: String) {
         val active = _uiState.value.activeProject ?: return
+        gameDevelopmentAgent.abortRunningInference()
         activeAgentJob?.cancel()
-        activeAgentJob = scope.launch {
+        activeAgentJob = scope.launch(Dispatchers.IO) {
             recordActivity("AI Incremental Edit", modificationPrompt.take(64), "AI")
             gameDevelopmentAgent.modifyExistingGame(active.id, modificationPrompt)
-            refreshAllState(active.id)
+            refreshAllStateSuspend(active.id)
         }
     }
 
@@ -535,6 +623,7 @@ class StudioViewModel(appContext: Context) {
     fun pauseAgent() = gameDevelopmentAgent.pause()
     fun resumeAgent() = gameDevelopmentAgent.resume()
     fun cancelAgent() {
+        gameDevelopmentAgent.abortRunningInference()
         activeAgentJob?.cancel()
         activeAgentJob = null
     }
@@ -574,7 +663,7 @@ class StudioViewModel(appContext: Context) {
                 _uiState.value = _uiState.value.copy(buildLogs = _uiState.value.buildLogs + line)
             }.onSuccess { artifact ->
                 _uiState.value = _uiState.value.copy(buildRunning = false, buildArtifact = artifact)
-                refreshAllState(active.id)
+                refreshAllStateSuspend(active.id)
             }.onFailure { err ->
                 _uiState.value = _uiState.value.copy(
                     buildRunning = false,
@@ -615,8 +704,12 @@ class StudioViewModel(appContext: Context) {
     }
 
     fun clearPartialDownloads() {
-        val res = errorRecoveryManager.clearCorruptedPartialDownloads()
-        refreshDeviceAndStorage()
-        _uiState.value = _uiState.value.copy(bannerMessage = res.message)
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                errorRecoveryManager.clearCorruptedPartialDownloads()
+            }
+            refreshDeviceAndStorageSuspend()
+            _uiState.value = _uiState.value.copy(bannerMessage = res.message)
+        }
     }
 }

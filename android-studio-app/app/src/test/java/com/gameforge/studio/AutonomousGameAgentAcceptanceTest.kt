@@ -7,10 +7,16 @@ import com.gameforge.studio.core.GodotExecutionBridge
 import com.gameforge.studio.core.GroqApiClient
 import com.gameforge.studio.core.ModelRepository
 import com.gameforge.studio.core.ProjectSessionStore
+import com.gameforge.studio.core.ResumableDownloader
 import com.gameforge.studio.data.AgentToolCall
 import com.gameforge.studio.data.GameCreationPhase
 import com.gameforge.studio.data.GameDesignPlan
+import com.gameforge.studio.data.PhaseCheckpointRecord
+import com.gameforge.studio.data.PhaseStatusRecord
+import com.gameforge.studio.data.TaskCheckpointState
 import com.gameforge.studio.data.TaskExecutionState
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -18,15 +24,22 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.ServerSocket
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+import kotlin.concurrent.thread
 
 class AutonomousGameAgentAcceptanceTest {
     @get:Rule
     val tempFolder = TemporaryFolder()
 
     @Test
-    fun allTwentyTwoSandboxedToolsRegisteredAndUnauthorizedToolsBlocked() {
-        assertEquals(24, AgentToolRegistry.ALLOWED_TOOLS.size) // 22 canonical tools + 2 backward-compatible aliases (create_folder, fix_errors)
+    fun allTwentyThreeSandboxedToolsRegisteredAndUnauthorizedToolsBlocked() {
+        assertEquals(25, AgentToolRegistry.ALLOWED_TOOLS.size) // 23 canonical tools + 2 backward-compatible aliases (create_folder, fix_errors)
         val registry = AgentToolRegistry(projectRootProvider = { File(tempFolder.root, it) })
 
         val shellAttempt = registry.executeTool("sec_test", AgentToolCall("bash", mapOf("cmd" to "rm -rf /")))
@@ -476,5 +489,224 @@ class AutonomousGameAgentAcceptanceTest {
 
         val exportRes = registry.executeTool("Mini3DAdventure", AgentToolCall("export_game"))
         assertTrue("Expected project export pre-flight to pass: ${exportRes.output}", exportRes.success)
+    }
+
+    @Test
+    fun createShaderToolValidatesGodot4SyntaxAndDiagnosticsDetectBrokenShaders() {
+        val projectRoot = File(tempFolder.root, "shader_game").apply { mkdirs() }
+        val bridge = GodotExecutionBridge()
+        val registry = AgentToolRegistry(projectRootProvider = { projectRoot }, godotBridge = bridge)
+
+        assertTrue(registry.executeTool("shader_game", AgentToolCall("create_project", mapOf("name" to "ShaderTest"))).success)
+
+        // Reject shader missing valid shader_type declaration
+        val badTypeRes = registry.executeTool(
+            "shader_game",
+            AgentToolCall("create_shader", mapOf("path" to "shaders/invalid.gdshader", "content" to "void fragment() { ALBEDO = vec3(1.0); }"))
+        )
+        assertFalse("create_shader must reject missing shader_type", badTypeRes.success)
+
+        // Valid Godot 4 spatial shader
+        val validShader = """
+            shader_type spatial;
+            uniform vec3 road_tint : source_color = vec3(0.15, 0.16, 0.18);
+            void fragment() {
+                ALBEDO = road_tint;
+                ROUGHNESS = 0.72;
+            }
+        """.trimIndent() + "\n"
+        val goodRes = registry.executeTool(
+            "shader_game",
+            AgentToolCall("create_shader", mapOf("path" to "shaders/asphalt_wet.gdshader", "content" to validShader))
+        )
+        assertTrue("Valid spatial shader should succeed: ${goodRes.output}", goodRes.success)
+        assertTrue(registry.executeTool("shader_game", AgentToolCall("validate_project")).success)
+
+        // Write broken shader with unbalanced brace directly and verify GodotExecutionBridge catches it
+        File(projectRoot, "shaders/broken_braces.gdshader").writeText("shader_type spatial;\nvoid fragment() {\n    ALBEDO = vec3(1.0);\n")
+        val diagRes = registry.executeTool("shader_game", AgentToolCall("diagnose_error"))
+        assertFalse("diagnose_error must detect unbalanced shader braces", diagRes.success)
+        assertTrue(diagRes.output.contains("FILE=shaders/broken_braces.gdshader"))
+    }
+
+    @Test
+    fun parseToolCallsRecoversFencedAndTruncatedJsonBatches() {
+        val registry = AgentToolRegistry(projectRootProvider = { File(tempFolder.root, it) })
+        val truncatedModelOutput = """
+            Here are the world files:
+            ```json
+            [
+              {
+                "tool": "create_shader",
+                "arguments": {
+                  "path": "shaders/sky_glow.gdshader",
+                  "content": "shader_type sky;\nvoid sky() { COLOR = vec3(0.2, 0.4, 0.8); }\n"
+                }
+              },
+              {
+                "tool": "create_script",
+                "arguments": {
+                  "path": "scripts/city_world.gd",
+                  "content": "extends Node3D\n"
+                }
+              },
+              {
+                "tool": "create_scene",
+                "arguments": {
+                  "path": "scenes/World.tscn",
+                  "content": "[gd_scene format=3
+        """.trimIndent()
+
+        val calls = registry.parseToolCalls(truncatedModelOutput)
+        assertEquals("Both complete JSON objects before truncation must be recovered", 2, calls.size)
+        assertEquals("create_shader", calls[0].tool)
+        assertEquals("shaders/sky_glow.gdshader", calls[0].arguments["path"])
+        assertEquals("create_script", calls[1].tool)
+        assertEquals("scripts/city_world.gd", calls[1].arguments["path"])
+    }
+
+    @Test
+    fun taskCheckpointStatePersistsAcrossStoreRestartsAndTracksPhaseTimings() {
+        val projectRoot = File(tempFolder.root, "checkpoint_game").apply { mkdirs() }
+        val store = ProjectSessionStore()
+
+        val checkpoint = TaskCheckpointState(
+            projectId = "checkpoint_game",
+            originalPrompt = "Build a 3D city racer",
+            mode = "NEW_GAME",
+            completedPhases = listOf(
+                GameCreationPhase.DEEP_PROMPT_ANALYSIS.name,
+                GameCreationPhase.GAME_DESIGN_DOCUMENT.name,
+                GameCreationPhase.PROJECT_CREATION.name
+            ),
+            failedPhase = GameCreationPhase.WORLD_CREATION.name,
+            lastError = "Local model inference timed out after 90000 ms",
+            generatedFiles = listOf("project.godot", "scenes/Main.tscn"),
+            phaseRecords = listOf(
+                PhaseCheckpointRecord(
+                    phase = GameCreationPhase.WORLD_CREATION.name,
+                    state = TaskExecutionState.FAILED.name,
+                    detail = "Local model inference timed out after 90000 ms",
+                    startedAtEpochMs = 1000L,
+                    endedAtEpochMs = 91000L,
+                    attempts = 1,
+                    error = "Local model inference timed out after 90000 ms"
+                )
+            ),
+            isComplete = false,
+            updatedAtEpochMs = 91000L
+        )
+        store.saveCheckpoint("checkpoint_game", checkpoint, explicitRoot = projectRoot)
+
+        val freshStore = ProjectSessionStore()
+        val restored = freshStore.loadCheckpoint("checkpoint_game", explicitRoot = projectRoot)
+        assertNotNull(restored)
+        assertFalse(restored!!.isComplete)
+        assertEquals("Build a 3D city racer", restored.originalPrompt)
+        assertEquals(3, restored.completedPhases.size)
+        assertEquals(GameCreationPhase.WORLD_CREATION.name, restored.failedPhase)
+        assertEquals(90_000L, restored.phaseRecords.first().endedAtEpochMs - restored.phaseRecords.first().startedAtEpochMs)
+
+        val phaseStatus = PhaseStatusRecord(
+            phase = GameCreationPhase.WORLD_CREATION,
+            state = TaskExecutionState.FAILED,
+            startedAtEpochMs = 1000L,
+            endedAtEpochMs = 3600L
+        )
+        assertEquals(2600L, phaseStatus.elapsedMs)
+
+        freshStore.clearCheckpoint("checkpoint_game", explicitRoot = projectRoot)
+        assertEquals(null, freshStore.loadCheckpoint("checkpoint_game", explicitRoot = projectRoot))
+    }
+
+    @Test
+    fun resumableDownloaderRecoversFromAbruptSocketAbortViaHttpRange206AndVerifiesZip() {
+        // Build a valid > 4 KB ZIP payload (simulating a Godot .tpz export template archive)
+        val zipBaos = ByteArrayOutputStream()
+        ZipOutputStream(zipBaos).use { zos ->
+            zos.putNextEntry(ZipEntry("version.txt"))
+            zos.write("4.8.0.stable\n".toByteArray(StandardCharsets.UTF_8))
+            zos.closeEntry()
+            zos.putNextEntry(ZipEntry("android_release.apk"))
+            zos.write(ByteArray(8192) { idx -> (idx % 251).toByte() })
+            zos.closeEntry()
+        }
+        val fullPayload = zipBaos.toByteArray()
+        val splitPoint = fullPayload.size / 2
+        val attemptsSeen = AtomicInteger(0)
+
+        val server = ServerSocket(0)
+        val port = server.localPort
+        val serverThread = thread(isDaemon = true) {
+            while (!server.isClosed) {
+                val client = runCatching { server.accept() }.getOrNull() ?: break
+                thread(isDaemon = true) {
+                    client.use { sock ->
+                        val reader = sock.getInputStream().bufferedReader(StandardCharsets.US_ASCII)
+                        var rangeStart = 0L
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                            if (line.startsWith("Range:", ignoreCase = true)) {
+                                val m = Regex("""bytes=(\d+)-""").find(line)
+                                rangeStart = m?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                            }
+                        }
+                        val out = sock.getOutputStream()
+                        val attemptNum = attemptsSeen.incrementAndGet()
+                        if (attemptNum == 1) {
+                            // First connection sends Content-Length and first half, then aborts socket mid-body!
+                            val header = "HTTP/1.1 200 OK\r\n" +
+                                "Content-Length: ${fullPayload.size}\r\n" +
+                                "Accept-Ranges: bytes\r\n" +
+                                "Connection: close\r\n\r\n"
+                            out.write(header.toByteArray(StandardCharsets.US_ASCII))
+                            out.write(fullPayload, 0, splitPoint)
+                            out.flush()
+                            // Abrupt close before remaining bytes are sent
+                        } else {
+                            // Second connection honors Range header with 206 Partial Content
+                            val remaining = fullPayload.size - rangeStart.toInt()
+                            val header = "HTTP/1.1 206 Partial Content\r\n" +
+                                "Content-Length: $remaining\r\n" +
+                                "Content-Range: bytes $rangeStart-${fullPayload.size - 1}/${fullPayload.size}\r\n" +
+                                "Connection: close\r\n\r\n"
+                            out.write(header.toByteArray(StandardCharsets.US_ASCII))
+                            out.write(fullPayload, rangeStart.toInt(), remaining)
+                            out.flush()
+                        }
+                    }
+                }
+            }
+        }
+
+        try {
+            val destFile = File(tempFolder.root, "godot_templates.tpz")
+            val partFile = File(tempFolder.root, "godot_templates.tpz.part")
+            val client = ResumableDownloader.createClient()
+
+            val outcome = runBlocking {
+                ResumableDownloader.downloadWithResume(
+                    client = client,
+                    url = "http://127.0.0.1:$port/godot_templates.tpz",
+                    destFile = destFile,
+                    partFile = partFile,
+                    expectedSizeBytes = fullPayload.size.toLong(),
+                    maxAttempts = 4
+                )
+            }
+
+            assertTrue("Download must take >= 2 attempts after socket abort", outcome.attemptsUsed >= 2)
+            assertFalse(".part file must be finalized into destination", partFile.exists())
+            assertTrue(destFile.exists())
+            assertArrayEquals("Resumed file bytes must match original ZIP payload verbatim", fullPayload, destFile.readBytes())
+            assertTrue(
+                "Finalized archive must pass real ZipFile verification",
+                ResumableDownloader.isValidZipArchive(destFile, minSizeBytes = 512L, minEntries = 2)
+            )
+        } finally {
+            server.close()
+            serverThread.join(1000L)
+        }
     }
 }

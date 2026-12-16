@@ -26,13 +26,10 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileInputStream
-import java.io.RandomAccessFile
 import java.security.MessageDigest
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 private val Context.modelRepoDataStore: DataStore<Preferences> by preferencesDataStore(name = "gameforge_model_repo")
@@ -44,18 +41,14 @@ private val Context.modelRepoDataStore: DataStore<Preferences> by preferencesDat
  *   and reopening the app NEVER triggers an unnecessary re-download.
  * - Enforces explicit ModelLifecycleState transitions:
  *   NOT_DOWNLOADED -> DOWNLOADING -> VERIFYING -> READY -> LOADING -> LOADED (or ERROR).
- * - Prevents duplicate concurrent downloads and supports resumable HTTP Range downloads,
- *   storage/RAM safety guards, OOM protection, and manual model deletion.
+ * - Prevents duplicate concurrent downloads and supports resumable HTTP Range downloads
+ *   with automatic transient-socket retry, storage/RAM safety guards, OOM protection, and deletion.
  */
 class ModelRepository(
     private val context: Context,
     private val inferenceEngine: LlamaInferenceEngine
 ) {
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .build()
+    private val client = ResumableDownloader.createClient()
 
     private val json = Json { ignoreUnknownKeys = true }
     private val downloadLock = AtomicBoolean(false)
@@ -265,47 +258,24 @@ class ModelRepository(
                 error = null
             )
 
-            val reqBuilder = Request.Builder().url(currentSpec.downloadUrl)
-            if (existingBytes > 0L) {
-                reqBuilder.header("Range", "bytes=$existingBytes-")
-            }
-
-            client.newCall(reqBuilder.build()).execute().use { response ->
-                if (!response.isSuccessful && response.code != 206) {
-                    error("Download failed with HTTP ${response.code}")
-                }
-                val isResumed = response.code == 206
-                val contentLen = response.body?.contentLength() ?: -1L
-                val totalBytes = when {
-                    contentLen > 0 && isResumed -> existingBytes + contentLen
-                    contentLen > 0 -> contentLen
-                    else -> currentSpec.expectedSizeBytes
-                }
-
-                val bodyStream = response.body?.byteStream() ?: error("Empty response stream")
-                RandomAccessFile(partFile, "rw").use { raf ->
-                    if (isResumed) raf.seek(existingBytes) else raf.setLength(0L)
-                    var written = if (isResumed) existingBytes else 0L
-                    val buffer = ByteArray(64 * 1024)
-                    var read: Int
-                    while (bodyStream.read(buffer).also { read = it } != -1) {
-                        raf.write(buffer, 0, read)
-                        written += read
-                        _state.value = _state.value.copy(
-                            lifecycleState = ModelLifecycleState.DOWNLOADING,
-                            downloadedBytes = written,
-                            totalBytes = totalBytes,
-                            progress = if (totalBytes > 0) (written.toFloat() / totalBytes).coerceIn(0f, 1f) else 0f,
-                            downloading = true,
-                            status = "Downloading (${written / (1024 * 1024)} / ${totalBytes / (1024 * 1024)} MB)"
-                        )
-                    }
-                }
-            }
-
-            if (!partFile.renameTo(destFile)) {
-                partFile.copyTo(destFile, overwrite = true)
-                partFile.delete()
+            ResumableDownloader.downloadWithResume(
+                client = client,
+                url = currentSpec.downloadUrl,
+                destFile = destFile,
+                partFile = partFile,
+                expectedSizeBytes = currentSpec.expectedSizeBytes,
+                maxAttempts = 5
+            ) { written, total, attempt, maxAttempts, retryNote ->
+                val resolvedTotal = total.takeIf { it > 0L } ?: currentSpec.expectedSizeBytes
+                _state.value = _state.value.copy(
+                    lifecycleState = ModelLifecycleState.DOWNLOADING,
+                    downloadedBytes = written,
+                    totalBytes = resolvedTotal,
+                    progress = if (resolvedTotal > 0L) (written.toFloat() / resolvedTotal).coerceIn(0f, 1f) else 0f,
+                    downloading = true,
+                    paused = false,
+                    status = retryNote ?: "Downloading (${written / (1024 * 1024)} / ${resolvedTotal / (1024 * 1024)} MB · #$attempt/$maxAttempts)"
+                )
             }
 
             // GGUF Magic + SHA-256 verification

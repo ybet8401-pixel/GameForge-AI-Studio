@@ -135,6 +135,33 @@ class GodotExecutionBridge(
             }
         }
 
+        // 2b. Validate .gdshader files (shader_type + balanced braces/parens)
+        allFiles.filter { it.extension.equals("gdshader", ignoreCase = true) }.forEach { shader ->
+            val rel = shader.relativeTo(projectRoot).path.replace(File.separatorChar, '/')
+            val text = shader.readText(Charsets.UTF_8)
+            if (!SHADER_TYPE_REGEX.containsMatchIn(text)) {
+                issues.add(GodotDiagnosticIssue(rel, 1, "ERROR", "Godot 4 shader must declare 'shader_type spatial;' (or canvas_item/particles/sky/fog)."))
+            }
+            val braceDelta = text.count { it == '{' } - text.count { it == '}' }
+            if (braceDelta != 0) {
+                issues.add(GodotDiagnosticIssue(rel, 1, "ERROR", "Unbalanced curly braces in shader (delta=$braceDelta)."))
+            }
+            val parenDelta = text.count { it == '(' } - text.count { it == ')' }
+            if (parenDelta != 0) {
+                issues.add(GodotDiagnosticIssue(rel, 1, "ERROR", "Unbalanced parentheses in shader (delta=$parenDelta)."))
+            }
+        }
+
+        // 2c. Validate .tres Godot 4 resource files
+        allFiles.filter { it.extension.equals("tres", ignoreCase = true) }.forEach { resFile ->
+            val rel = resFile.relativeTo(projectRoot).path.replace(File.separatorChar, '/')
+            val lines = resFile.readLines(Charsets.UTF_8)
+            val firstNonEmpty = lines.indexOfFirst { it.isNotBlank() }
+            if (firstNonEmpty < 0 || !lines[firstNonEmpty].trim().startsWith("[gd_resource")) {
+                issues.add(GodotDiagnosticIssue(rel, 1, "ERROR", "Invalid Godot 4 resource header: expected '[gd_resource ... format=3]'."))
+            }
+        }
+
         // 3. Optionally execute real headless Godot binary if installed on host OS (CI/Desktop)
         val headlessBin = findHostGodotBinary()
         if (headlessBin != null && issues.none { it.severity == "ERROR" }) {
@@ -290,6 +317,7 @@ class GodotExecutionBridge(
         private val KINEMATIC_3D_REGEX = Regex("""\bKinematicBody(?:3D)?\b""")
         private val EXTENDS_SPATIAL_REGEX = Regex("""\bextends\s+Spatial\b""")
         private val MOVE_AND_SLIDE_ARGS_REGEX = Regex("""\bmove_and_slide\s*\([^)]+\)""")
+        private val SHADER_TYPE_REGEX = Regex("""\bshader_type\s+(spatial|canvas_item|particles|sky|fog)\s*;""")
 
         /**
          * Strips # comments and quoted string literal contents from a GDScript line
