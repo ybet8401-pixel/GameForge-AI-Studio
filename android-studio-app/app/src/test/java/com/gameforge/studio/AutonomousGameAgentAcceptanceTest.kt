@@ -134,6 +134,23 @@ class AutonomousGameAgentAcceptanceTest {
     }
 
     @Test
+    fun llamaInferenceEngineIsLoadedStartsFalseAndTracksUnloadTransitionsHonestly() {
+        val engine = com.gameforge.studio.core.LlamaInferenceEngine()
+        val dummyFile = File(tempFolder.root, "fake.gguf").apply { writeBytes(ByteArray(32)) }
+
+        assertFalse("Engine must never claim isLoaded() before native load", engine.isLoaded())
+        assertFalse("Engine must not claim isModelLoaded() for disk-only file", engine.isModelLoaded(dummyFile))
+        assertEquals(com.gameforge.studio.data.ModelRuntimeState.MODEL_FILE_MISSING, engine.runtimeState.value)
+
+        engine.unload(fileStillAvailableOnDisk = true)
+        assertFalse(engine.isLoaded())
+        assertEquals(com.gameforge.studio.data.ModelRuntimeState.MODEL_FILE_AVAILABLE, engine.runtimeState.value)
+
+        engine.unload(fileStillAvailableOnDisk = false)
+        assertEquals(com.gameforge.studio.data.ModelRuntimeState.MODEL_FILE_MISSING, engine.runtimeState.value)
+    }
+
+    @Test
     fun groqModelListParserFiltersNonChatModelsAndExtractsCapabilities() {
         val samplePayload = """
             {

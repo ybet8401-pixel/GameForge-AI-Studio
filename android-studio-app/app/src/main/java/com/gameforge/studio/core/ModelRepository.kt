@@ -13,6 +13,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.gameforge.studio.data.AiModelSpec
 import com.gameforge.studio.data.ModelDownloadState
 import com.gameforge.studio.data.ModelLifecycleState
+import com.gameforge.studio.data.ModelRuntimeState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -98,21 +99,27 @@ class ModelRepository(
                 (persistedSize == 0L || persistedSize == fileSize)
 
             if (matchesPersistedRecord) {
+                val alreadyLoaded = inferenceEngine.isModelLoaded(candidateFile)
                 _state.value = ModelDownloadState(
-                    lifecycleState = ModelLifecycleState.READY,
+                    lifecycleState = if (alreadyLoaded) ModelLifecycleState.LOADED else ModelLifecycleState.READY,
+                    runtimeState = if (alreadyLoaded) ModelRuntimeState.MODEL_LOADED else ModelRuntimeState.MODEL_FILE_AVAILABLE,
                     downloadedBytes = fileSize,
                     totalBytes = fileSize,
                     progress = 1f,
-                    status = "Verified on Disk (${fileSize / (1024 * 1024)} MB)",
+                    status = if (alreadyLoaded) {
+                        "AI Model Loaded & Ready (${fileSize / (1024 * 1024)} MB)"
+                    } else {
+                        "Verified on Disk (${fileSize / (1024 * 1024)} MB)"
+                    },
                     downloading = false,
                     paused = false,
                     sha256Verified = true,
                     verifiedSha256 = persistedSha,
                     modelFilePath = candidateFile.absolutePath,
-                    inferenceVerified = inferenceEngine.isLoaded(),
+                    inferenceVerified = alreadyLoaded,
                     error = null
                 )
-                if (autoLoadIfMemoryHealthy) {
+                if (!alreadyLoaded && autoLoadIfMemoryHealthy) {
                     loadVerifiedModelIntoRuntime(candidateFile, persistedSha)
                 }
                 return@withContext
@@ -121,6 +128,7 @@ class ModelRepository(
             // File exists on disk with valid GGUF header, verify SHA-256 once and persist it
             _state.value = _state.value.copy(
                 lifecycleState = ModelLifecycleState.VERIFYING,
+                runtimeState = ModelRuntimeState.MODEL_FILE_AVAILABLE,
                 downloadedBytes = fileSize,
                 totalBytes = fileSize,
                 progress = 1f,
@@ -129,15 +137,18 @@ class ModelRepository(
             )
             val sha = computeSha256(candidateFile)
             persistVerifiedRecord(candidateFile, sha, currentSpec.id)
+            val alreadyLoaded = inferenceEngine.isModelLoaded(candidateFile)
             _state.value = _state.value.copy(
-                lifecycleState = ModelLifecycleState.READY,
+                lifecycleState = if (alreadyLoaded) ModelLifecycleState.LOADED else ModelLifecycleState.READY,
+                runtimeState = if (alreadyLoaded) ModelRuntimeState.MODEL_LOADED else ModelRuntimeState.MODEL_FILE_AVAILABLE,
                 sha256Verified = true,
                 verifiedSha256 = sha,
                 modelFilePath = candidateFile.absolutePath,
+                inferenceVerified = alreadyLoaded,
                 status = "Verified on Disk (${fileSize / (1024 * 1024)} MB)",
                 error = null
             )
-            if (autoLoadIfMemoryHealthy) {
+            if (!alreadyLoaded && autoLoadIfMemoryHealthy) {
                 loadVerifiedModelIntoRuntime(candidateFile, sha)
             }
             return@withContext
@@ -361,10 +372,23 @@ class ModelRepository(
     }
 
     suspend fun loadVerifiedModelIntoRuntime(modelFile: File, sha256: String) = withContext(Dispatchers.IO) {
+        if (!modelFile.exists() || modelFile.length() < MIN_VALID_GGUF_BYTES) {
+            _state.value = _state.value.copy(
+                lifecycleState = ModelLifecycleState.NOT_DOWNLOADED,
+                runtimeState = ModelRuntimeState.MODEL_FILE_MISSING,
+                sha256Verified = false,
+                inferenceVerified = false,
+                status = "Model File Missing on Disk",
+                error = "GGUF model file is missing from permanent storage."
+            )
+            return@withContext
+        }
+
         val availMb = getAvailableRamMb()
         if (availMb < 1_100L) {
             _state.value = _state.value.copy(
                 lifecycleState = ModelLifecycleState.READY,
+                runtimeState = ModelRuntimeState.MODEL_FILE_AVAILABLE,
                 sha256Verified = true,
                 verifiedSha256 = sha256,
                 modelFilePath = modelFile.absolutePath,
@@ -377,9 +401,11 @@ class ModelRepository(
 
         _state.value = _state.value.copy(
             lifecycleState = ModelLifecycleState.LOADING,
+            runtimeState = ModelRuntimeState.MODEL_LOADING,
             sha256Verified = true,
             verifiedSha256 = sha256,
             modelFilePath = modelFile.absolutePath,
+            inferenceVerified = false,
             status = "Loading GGUF into llama.cpp & testing inference...",
             error = null
         )
@@ -387,9 +413,10 @@ class ModelRepository(
         val verifyResult = try {
             inferenceEngine.loadAndVerify(modelFile)
         } catch (oom: OutOfMemoryError) {
-            inferenceEngine.unload()
+            inferenceEngine.unload(fileStillAvailableOnDisk = true)
             _state.value = _state.value.copy(
                 lifecycleState = ModelLifecycleState.ERROR,
+                runtimeState = ModelRuntimeState.MODEL_ERROR,
                 inferenceVerified = false,
                 status = "OOM During Load",
                 error = "Insufficient RAM to allocate llama.cpp context."
@@ -397,21 +424,23 @@ class ModelRepository(
             return@withContext
         }
 
-        if (!verifyResult.success) {
+        if (!verifyResult.success || !inferenceEngine.isModelLoaded(modelFile)) {
             _state.value = _state.value.copy(
                 lifecycleState = ModelLifecycleState.ERROR,
+                runtimeState = ModelRuntimeState.MODEL_ERROR,
                 sha256Verified = true,
                 verifiedSha256 = sha256,
                 modelFilePath = modelFile.absolutePath,
                 inferenceVerified = false,
                 status = "Inference Verification Failed",
-                error = verifyResult.error
+                error = verifyResult.error ?: "Native llama.cpp failed to keep model loaded."
             )
             return@withContext
         }
 
         _state.value = _state.value.copy(
             lifecycleState = ModelLifecycleState.LOADED,
+            runtimeState = ModelRuntimeState.MODEL_LOADED,
             downloadedBytes = modelFile.length(),
             totalBytes = modelFile.length(),
             progress = 1f,
@@ -428,8 +457,30 @@ class ModelRepository(
         )
     }
 
+    /**
+     * Unloads model from native RAM while preserving the verified GGUF file on disk.
+     */
+    fun unloadModelFromMemory() {
+        val fileExists = getModelFile().let { it.exists() && it.length() >= MIN_VALID_GGUF_BYTES }
+        _state.value = _state.value.copy(
+            runtimeState = ModelRuntimeState.MODEL_UNLOADING,
+            status = "Unloading model from RAM..."
+        )
+        inferenceEngine.unload(fileStillAvailableOnDisk = fileExists)
+        _state.value = _state.value.copy(
+            lifecycleState = if (fileExists) ModelLifecycleState.READY else ModelLifecycleState.NOT_DOWNLOADED,
+            runtimeState = if (fileExists) ModelRuntimeState.MODEL_FILE_AVAILABLE else ModelRuntimeState.MODEL_FILE_MISSING,
+            inferenceVerified = false,
+            status = if (fileExists) "Verified on Disk (Unloaded from RAM)" else "Not Downloaded"
+        )
+    }
+
     suspend fun deleteModelManually() = withContext(Dispatchers.IO) {
-        inferenceEngine.unload()
+        _state.value = _state.value.copy(
+            runtimeState = ModelRuntimeState.MODEL_UNLOADING,
+            status = "Unloading & deleting local model..."
+        )
+        inferenceEngine.unload(fileStillAvailableOnDisk = false)
         getModelFile().delete()
         getPartialFile().delete()
         context.modelRepoDataStore.edit { prefs ->
@@ -441,6 +492,7 @@ class ModelRepository(
         }
         _state.value = ModelDownloadState(
             lifecycleState = ModelLifecycleState.NOT_DOWNLOADED,
+            runtimeState = ModelRuntimeState.MODEL_FILE_MISSING,
             totalBytes = _spec.value.expectedSizeBytes,
             status = "Model Deleted — Not Downloaded"
         )

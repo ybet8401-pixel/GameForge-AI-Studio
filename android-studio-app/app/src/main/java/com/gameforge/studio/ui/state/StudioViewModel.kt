@@ -608,6 +608,7 @@ class StudioViewModel(appContext: Context) {
     }
 
     fun releaseNativeMemory() {
+        modelRepository.unloadModelFromMemory()
         val res = errorRecoveryManager.releaseNativeMemoryForSafety()
         refreshDeviceAndStorage()
         _uiState.value = _uiState.value.copy(bannerMessage = res.message)

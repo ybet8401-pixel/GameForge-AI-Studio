@@ -19,8 +19,12 @@ class AIInferenceEngine(
     private val _loaded = MutableStateFlow(false)
     val loaded: StateFlow<Boolean> = _loaded.asStateFlow()
 
+    val runtimeState: StateFlow<com.gameforge.studio.data.ModelRuntimeState> = nativeEngine.runtimeState
+
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
+
+    fun isLoaded(): Boolean = nativeEngine.isLoaded()
 
     fun isNativeBackendAvailable(): Boolean = LlamaNativeBridge.isLibraryAvailable()
 

@@ -36,9 +36,19 @@ enum class ModelLifecycleState(val label: String) {
     ERROR("Error")
 }
 
+enum class ModelRuntimeState(val label: String) {
+    MODEL_FILE_MISSING("Model File Missing"),
+    MODEL_FILE_AVAILABLE("Model File Available"),
+    MODEL_LOADING("Loading Model"),
+    MODEL_LOADED("Model Loaded"),
+    MODEL_UNLOADING("Unloading Model"),
+    MODEL_ERROR("Model Error")
+}
+
 @Serializable
 data class ModelDownloadState(
     val lifecycleState: ModelLifecycleState = ModelLifecycleState.NOT_DOWNLOADED,
+    val runtimeState: ModelRuntimeState = ModelRuntimeState.MODEL_FILE_MISSING,
     val downloadedBytes: Long = 0L,
     val totalBytes: Long = 0L,
     val progress: Float = 0f,

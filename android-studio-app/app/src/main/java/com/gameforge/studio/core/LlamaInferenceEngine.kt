@@ -1,6 +1,10 @@
 package com.gameforge.studio.core
 
+import com.gameforge.studio.data.ModelRuntimeState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -31,12 +35,42 @@ data class InferenceVerificationResult(
     val error: String? = null
 )
 
+/**
+ * Manages real native llama.cpp model loading, inference verification, and unloading.
+ * Distinguishes strictly between file presence on disk vs. a verified model loaded in native RAM.
+ */
 class LlamaInferenceEngine {
     @Volatile
     private var loadedModelPath: String? = null
 
+    @Volatile
+    private var inferenceVerifiedInMemory: Boolean = false
+
+    private val _runtimeState = MutableStateFlow(ModelRuntimeState.MODEL_FILE_MISSING)
+    val runtimeState: StateFlow<ModelRuntimeState> = _runtimeState.asStateFlow()
+
+    /**
+     * Returns true ONLY when the GGUF model has actually been loaded into llama.cpp native memory
+     * and passed live inference verification (never true for mere file presence on disk).
+     */
+    fun isLoaded(): Boolean =
+        inferenceVerifiedInMemory &&
+            loadedModelPath != null &&
+            LlamaNativeBridge.isLibraryAvailable()
+
+    /**
+     * Returns true ONLY when the exact specified model file is currently loaded and verified in memory.
+     */
+    fun isModelLoaded(modelFile: File): Boolean =
+        isLoaded() && loadedModelPath == modelFile.absolutePath
+
+    fun getLoadedModelPath(): String? = if (isLoaded()) loadedModelPath else null
+
     suspend fun loadAndVerify(modelFile: File): InferenceVerificationResult = withContext(Dispatchers.IO) {
         if (!modelFile.exists() || modelFile.length() < 1024 * 1024) {
+            loadedModelPath = null
+            inferenceVerifiedInMemory = false
+            _runtimeState.value = ModelRuntimeState.MODEL_FILE_MISSING
             return@withContext InferenceVerificationResult(
                 success = false,
                 latencyMs = 0L,
@@ -45,6 +79,9 @@ class LlamaInferenceEngine {
             )
         }
         if (!LlamaNativeBridge.isLibraryAvailable()) {
+            loadedModelPath = null
+            inferenceVerifiedInMemory = false
+            _runtimeState.value = ModelRuntimeState.MODEL_ERROR
             return@withContext InferenceVerificationResult(
                 success = false,
                 latencyMs = 0L,
@@ -53,9 +90,15 @@ class LlamaInferenceEngine {
             )
         }
 
+        _runtimeState.value = ModelRuntimeState.MODEL_LOADING
+        inferenceVerifiedInMemory = false
+
         val cpuCores = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
         val loaded = LlamaNativeBridge.nativeLoadModel(modelFile.absolutePath, 4096, cpuCores)
         if (!loaded) {
+            loadedModelPath = null
+            inferenceVerifiedInMemory = false
+            _runtimeState.value = ModelRuntimeState.MODEL_ERROR
             return@withContext InferenceVerificationResult(
                 success = false,
                 latencyMs = 0L,
@@ -71,6 +114,10 @@ class LlamaInferenceEngine {
         val elapsed = System.currentTimeMillis() - startMs
 
         if (raw.startsWith("ERROR:") || raw.isBlank()) {
+            LlamaNativeBridge.nativeUnload()
+            loadedModelPath = null
+            inferenceVerifiedInMemory = false
+            _runtimeState.value = ModelRuntimeState.MODEL_ERROR
             return@withContext InferenceVerificationResult(
                 success = false,
                 latencyMs = elapsed,
@@ -79,6 +126,8 @@ class LlamaInferenceEngine {
             )
         }
 
+        inferenceVerifiedInMemory = true
+        _runtimeState.value = ModelRuntimeState.MODEL_LOADED
         InferenceVerificationResult(
             success = true,
             latencyMs = elapsed,
@@ -88,8 +137,8 @@ class LlamaInferenceEngine {
 
     suspend fun generateCode(systemPrompt: String, userPrompt: String, maxTokens: Int = 1024): Result<String> =
         withContext(Dispatchers.IO) {
-            if (loadedModelPath == null || !LlamaNativeBridge.isLibraryAvailable()) {
-                return@withContext Result.failure(IllegalStateException("Local AI model is not loaded and verified."))
+            if (!isLoaded()) {
+                return@withContext Result.failure(IllegalStateException("Local AI model is not loaded and verified in memory."))
             }
             val formatted = buildString {
                 append("<|im_start|>system\n").append(systemPrompt).append("<|im_end|>\n")
@@ -104,10 +153,17 @@ class LlamaInferenceEngine {
             }
         }
 
-    fun unload() {
+    fun unload(fileStillAvailableOnDisk: Boolean = false) {
+        _runtimeState.value = ModelRuntimeState.MODEL_UNLOADING
         if (loadedModelPath != null && LlamaNativeBridge.isLibraryAvailable()) {
             LlamaNativeBridge.nativeUnload()
         }
         loadedModelPath = null
+        inferenceVerifiedInMemory = false
+        _runtimeState.value = if (fileStillAvailableOnDisk) {
+            ModelRuntimeState.MODEL_FILE_AVAILABLE
+        } else {
+            ModelRuntimeState.MODEL_FILE_MISSING
+        }
     }
 }
